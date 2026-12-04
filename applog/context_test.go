@@ -75,6 +75,7 @@ func TestAddContextFields(t *testing.T) {
 }
 
 func TestFromContext(t *testing.T) {
+	isolateLoggingState(t)
 	// Use observer to verify input data for a logger.
 	core, observed := observer.New(zap.DebugLevel)
 	testLogger := zap.New(core)

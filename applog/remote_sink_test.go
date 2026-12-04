@@ -314,9 +314,8 @@ func TestNoRecursiveLogging_Fallback(t *testing.T) {
 	globalCapture := &capturingCore{}
 	remoteCapture := &capturingCore{}
 
-	globalLogger = zap.New(globalCapture, zap.AddCaller())
-	oldLogger := globalLogger
-	defer setLogger(oldLogger)
+	isolateLoggingState(t)
+	globalLogger = zap.New(zapcore.NewTee(globalCapture, newRemoteCore(zapcore.DebugLevel)), zap.AddCaller())
 	setLogger(globalLogger)
 	noRemoteLogger = zap.New(remoteCapture, zap.AddCaller())
 
@@ -332,7 +331,7 @@ func TestNoRecursiveLogging_Fallback(t *testing.T) {
 
 	// Here we're calling `applog.Info` where:
 	// - It writes a message to "test message" to globalLogger (with Info level);
-	// - logToRemoteSink() call inside Info function will call rs.Write, that within flush() should call a
+	// - the remote core of globalLogger will call rs.Write, that within flush() should call a
 	//   ts.WriteLogEntryToRemote, that finally will call our `NoRemote().Info("simulated error")`.
 	done := make(chan struct{})
 	go func() {
