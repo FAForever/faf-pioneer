@@ -53,7 +53,10 @@ type PeerManager struct {
 	peers            map[uint]*Peer
 	icebreakerClient *icebreaker.Client
 	// sendEvent posts an event to ICE-Breaker (icebreakerClient.SendEvent, replaceable in tests).
-	sendEvent            func(icebreaker.EventMessage) error
+	sendEvent func(icebreaker.EventMessage) error
+	// candidateSendLocks holds one *sync.Mutex per remote player id. It outlives the Peer, so sends stay
+	// ordered when a peer is removed and created again, and the closing event can wait for them.
+	candidateSendLocks   sync.Map
 	icebreakerEvents     <-chan icebreaker.EventMessage
 	turnServer           []*stun.URI
 	gameUdpPort          uint
@@ -383,10 +386,10 @@ func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) 
 var errOutdatedCandidates = errors.New("ICE attempt is no longer current")
 
 func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidatesGatheredCallback {
-	// Serialises the candidate sends to one remote peer. The currency check runs under the same lock as the
-	// send, so a slow send of an outdated attempt cannot reach the remote after the newer attempt's send:
+	// Serialises the candidate sends to one remote player. The currency check runs under the same lock as
+	// the send, so a slow send of an outdated attempt cannot reach the remote after the newer attempt's send:
 	// the newer send waits for it and the remote applies the newest credentials last.
-	var sendMu sync.Mutex
+	sendMu := p.candidateSendLock(remotePeer)
 
 	return func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool) {
 		send := func() error {
@@ -421,6 +424,20 @@ func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidates
 	}
 }
 
+func (p *PeerManager) candidateSendLock(remotePeer uint) *sync.Mutex {
+	lock, _ := p.candidateSendLocks.LoadOrStore(remotePeer, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+// awaitInFlightCandidateSends returns once no candidate send that started before is still running.
+func (p *PeerManager) awaitInFlightCandidateSends() {
+	p.candidateSendLocks.Range(func(_, lock any) bool {
+		lock.(*sync.Mutex).Lock()
+		lock.(*sync.Mutex).Unlock() //nolint:staticcheck // waiting for the holder is the point
+		return true
+	})
+}
+
 func (p *PeerManager) retrySendCandidates(remote uint, send func() error, attempts int) {
 	for i := 0; i < attempts && p.ctx.Err() == nil; i++ {
 		d := time.Second * time.Duration(1<<i) // 1s, 2s, 4s, 8s, 16s
@@ -438,11 +455,23 @@ func (p *PeerManager) retrySendCandidates(remote uint, send func() error, attemp
 }
 
 func (p *PeerManager) HandleGameDisconnected() {
+	p.peersMu.Lock()
+	peers := make([]*Peer, 0, len(p.peers))
 	for _, peer := range p.peers {
+		peers = append(peers, peer)
+	}
+	p.peersMu.Unlock()
+
+	for _, peer := range peers {
 		_ = peer.Close()
 	}
 
-	err := p.icebreakerClient.SendEvent(
+	// The closed peers are no longer current, so later candidate sends stop at their currency check. A send
+	// still in flight must reach the remotes before the closing event: arriving after it, it would make them
+	// create this peer again.
+	p.awaitInFlightCandidateSends()
+
+	err := p.sendEvent(
 		icebreaker.PeerClosingMessage{
 			BaseEvent: icebreaker.BaseEvent{
 				EventType: icebreaker.EventKindPeerClosing,
