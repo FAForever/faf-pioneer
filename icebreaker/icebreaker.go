@@ -206,7 +206,8 @@ func (c *Client) registerAddresses() {
 				SetAuthToken(c.sessionToken).
 				Post(url)
 			if err != nil {
-				applog.Debug(
+				// Expected for an address family the client has no connectivity for (e.g. no IPv6).
+				applog.Info(
 					"Could not register client address with ICE-Breaker API",
 					zap.String("addressFamily", registrationClient.addressFamily),
 					zap.Error(err),
@@ -214,12 +215,18 @@ func (c *Client) registerAddresses() {
 				return
 			}
 			if resp.StatusCode() != http.StatusNoContent {
-				applog.Debug(
+				// The firewall will not let this address reach the STUN/TURN servers.
+				applog.Warn(
 					"ICE-Breaker API rejected client address registration",
 					zap.String("addressFamily", registrationClient.addressFamily),
 					zap.String("status", resp.Status()),
 				)
+				return
 			}
+			applog.Info(
+				"Registered client address with ICE-Breaker API",
+				zap.String("addressFamily", registrationClient.addressFamily),
+			)
 		}()
 	}
 	waitGroup.Wait()

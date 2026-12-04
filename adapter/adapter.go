@@ -89,9 +89,9 @@ func (a *Adapter) Start() error {
 		return fmt.Errorf("could not parse ice servers: %v", err)
 	}
 
-	// Debug obtained/available ICE servers.
+	// Log the obtained ICE servers (credentials are separate fields and never logged).
 	for _, server := range sessionGameResponse.Servers {
-		applog.Debug("Stun/turn server", zap.Strings("urls", server.Urls))
+		applog.Info("Stun/turn server", zap.String("id", server.Id), zap.Strings("urls", server.Urls))
 	}
 
 	if len(sessionGameResponse.Servers) == 0 {
