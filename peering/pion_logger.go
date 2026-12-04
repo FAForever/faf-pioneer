@@ -2,6 +2,7 @@ package peering
 
 import (
 	"fmt"
+	"strings"
 
 	"faf-pioneer/applog"
 
@@ -37,7 +38,22 @@ func (l *pionLogger) Debugf(string, ...any) {}
 func (l *pionLogger) Info(string)           {}
 func (l *pionLogger) Infof(string, ...any)  {}
 
+// benignPionWarnings are warnings pion emits during every normal connection setup. They are logged at
+// debug level so the real problems (unreachable servers, failed allocations) stand out.
+var benignPionWarnings = []string{
+	// Responses to connectivity checks that were already answered or belong to a replaced pair.
+	"Discard message from",
+	// A connectivity check tick before the remote candidates arrived.
+	"Failed to ping without candidate pairs",
+}
+
 func (l *pionLogger) Warn(msg string) {
+	for _, benign := range benignPionWarnings {
+		if strings.HasPrefix(msg, benign) {
+			l.logger.Debug("pion: "+msg, zap.String("pionScope", l.scope))
+			return
+		}
+	}
 	l.logger.Warn("pion: "+msg, zap.String("pionScope", l.scope))
 }
 

@@ -285,6 +285,9 @@ func (p *Peer) newAgent(iceServers []*stun.URI, localUfrag string) (*ice.Agent, 
 		FailedTimeout:       &failedTimeout,
 		KeepaliveInterval:   &keepAliveInterval,
 		LoggerFactory:       newPionLoggerFactory(applog.FromContext(p.ctx)),
+		// Candidates carry plain IPs and the signalling never contains .local names, so mDNS is not
+		// needed. It would only open multicast sockets, which log warnings on Windows.
+		MulticastDNSMode: ice.MulticastDNSModeDisabled,
 	})
 }
 
