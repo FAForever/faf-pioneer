@@ -205,15 +205,7 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 
 	// If the candidates never reach us (signalling down on either side) no connect attempt would start and
 	// nothing would ever replace this agent. End the attempt then, so that a reconnection gets scheduled.
-	time.AfterFunc(connectTimeout, func() {
-		p.mu.Lock()
-		stalled := p.agentGen == gen && p.agent != nil && !p.dialStarted
-		p.mu.Unlock()
-		if stalled {
-			applog.FromContext(p.ctx).Warn("No remote candidates received in time, restarting ICE attempt")
-			p.handleStateChange(gen, ice.ConnectionStateClosed)
-		}
-	})
+	time.AfterFunc(connectTimeout, func() { p.endStalledAttempt(gen) })
 
 	// The remote already sent us its candidates while we had no agent.
 	if pending := p.pendingRemote; pending != nil {
@@ -386,6 +378,26 @@ func (p *Peer) isCurrentAgent(gen uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.agentGen == gen && p.agent != nil && !p.closed
+}
+
+// endStalledAttempt ends the attempt of agent generation gen if it never started dialing. The agent is
+// closed in the same critical section as the check, so AddCandidates cannot start dialing it in between;
+// candidates arriving afterwards are kept as pendingRemote for the replacement attempt.
+func (p *Peer) endStalledAttempt(gen uint64) {
+	p.mu.Lock()
+	stalled := p.agentGen == gen && p.agent != nil && !p.dialStarted
+	if stalled {
+		p.closeAgentLocked()
+	}
+	p.mu.Unlock()
+
+	if !stalled {
+		return
+	}
+	applog.FromContext(p.ctx).Warn("No remote candidates received in time, restarting ICE attempt")
+	if p.onStateChanged != nil {
+		p.onStateChanged(p, ice.ConnectionStateClosed)
+	}
 }
 
 func (p *Peer) handleStateChange(gen uint64, state ice.ConnectionState) {
