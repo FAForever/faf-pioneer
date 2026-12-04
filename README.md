@@ -21,6 +21,10 @@ connection: game UDP packets are written to it as they are, without SDP, DTLS, S
 Note: without DTLS the game datagrams are neither encrypted nor authenticated beyond the ICE address checks
 (same as the Java/Kotlin ICE adapters).
 
+With `--force-turn-relay` (or `forceRelay` from the faf-icebreaker session) only relay candidates are gathered and
+sent, so the remote player never learns the local or public addresses. There is no fallback: if no TURN server is
+reachable, the connection fails and is retried relay-only.
+
 Connection loss is detected by the ICE keepalives (disconnected/failed timeouts); a failed attempt is retried with a
 fresh agent.
 

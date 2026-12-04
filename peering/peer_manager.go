@@ -350,15 +350,8 @@ func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) 
 		applog.FromContext(peer.ctx).Info(
 			"Peer connection failed or closed, scheduling immediate reconnection")
 
-		if state == ice.ConnectionStateFailed {
-			peer.mu.Lock()
-			if peer.forceTurnRelay {
-				applog.FromContext(peer.ctx).Info("Switching to fallback relay All policy")
-				peer.forceTurnRelay = false
-			}
-			peer.mu.Unlock()
-		}
-
+		// A failed relay-only attempt is retried relay-only: falling back to host or server reflexive
+		// candidates would reveal the addresses that force relay is meant to keep private.
 		p.scheduleReconnection(peer.PeerId())
 	case ice.ConnectionStateDisconnected:
 		// The ICE agent noticed that no traffic arrives anymore. This can be transient on a flaky network,

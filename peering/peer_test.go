@@ -209,3 +209,43 @@ func TestOutdatedAgentIsNotCurrent(t *testing.T) {
 	require.NoError(t, p.ConnectOnce(nil))
 	require.False(t, p.isCurrentAgent(first))
 }
+
+// Force relay exists to keep the player's addresses private: a failed relay-only attempt must not make the
+// next attempt gather and publish host or server reflexive candidates.
+func TestFailedRelayOnlyAttemptKeepsRelayOnly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.forceTurnRelay = true
+	m := &PeerManager{ctx: ctx, peers: map[uint]*Peer{}}
+
+	m.onPeerStateChanged(p, ice.ConnectionStateFailed)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.True(t, p.forceTurnRelay)
+}
+
+func TestRelayOnlyAttemptPublishesNoHostOrReflexiveCandidates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.forceTurnRelay = true
+	published := make(chan []string, 1)
+	p.onCandidatesGathered = func(_ *icebreaker.IceSession, c []string, _ func() bool) { published <- c }
+
+	// Without a TURN server there is nothing to gather, and nothing else may be published instead.
+	require.NoError(t, p.ConnectOnce(nil))
+
+	select {
+	case candidates := <-published:
+		for _, c := range candidates {
+			require.NotContains(t, c, "typ host")
+			require.NotContains(t, c, "typ srflx")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("gathering did not finish")
+	}
+}

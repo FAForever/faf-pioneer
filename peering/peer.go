@@ -149,12 +149,8 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 
 	agent, err := p.newAgent(iceServers)
 	if err != nil && p.forceTurnRelay {
-		applog.FromContext(p.ctx).Warn(
-			"Failed to create ICE agent with relay-only candidates, falling back",
-			zap.Error(err),
-		)
-		p.forceTurnRelay = false
-		agent, err = p.newAgent(iceServers)
+		// Never fall back to host or server reflexive candidates: force relay keeps the addresses private.
+		return fmt.Errorf("cannot create relay-only ICE agent (no usable TURN server?): %w", err)
 	}
 	if err != nil {
 		return fmt.Errorf("cannot create ICE agent: %w", err)
