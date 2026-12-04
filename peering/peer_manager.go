@@ -2,6 +2,7 @@ package peering
 
 import (
 	"context"
+	"errors"
 	"faf-pioneer/applog"
 	"faf-pioneer/gpgnet"
 	"faf-pioneer/icebreaker"
@@ -45,12 +46,14 @@ type PeerHandler interface {
 }
 
 type PeerManager struct {
-	ctx                  context.Context
-	localUserId          uint
-	gameId               uint64
-	peersMu              sync.Mutex
-	peers                map[uint]*Peer
-	icebreakerClient     *icebreaker.Client
+	ctx              context.Context
+	localUserId      uint
+	gameId           uint64
+	peersMu          sync.Mutex
+	peers            map[uint]*Peer
+	icebreakerClient *icebreaker.Client
+	// sendEvent posts an event to ICE-Breaker (icebreakerClient.SendEvent, replaceable in tests).
+	sendEvent            func(icebreaker.EventMessage) error
 	icebreakerEvents     <-chan icebreaker.EventMessage
 	turnServer           []*stun.URI
 	gameUdpPort          uint
@@ -86,6 +89,8 @@ func NewPeerManager(
 	// Note:
 	// Setting maxLobbyPeers for `reconnectionRequests` initial capacity does not bound its size:
 	// maps grow to accommodate the number of items stored in them.
+
+	peerManager.sendEvent = icebreakerClient.SendEvent
 
 	return &peerManager
 }
@@ -381,10 +386,23 @@ func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) 
 	}
 }
 
+// errOutdatedCandidates is returned for candidates of an ICE attempt that was replaced or closed meanwhile.
+var errOutdatedCandidates = errors.New("ICE attempt is no longer current")
+
 func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidatesGatheredCallback {
+	// Serialises the candidate sends to one remote peer. The currency check runs under the same lock as the
+	// send, so a slow send of an outdated attempt cannot reach the remote after the newer attempt's send:
+	// the newer send waits for it and the remote applies the newest credentials last.
+	var sendMu sync.Mutex
+
 	return func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool) {
-		err := p.icebreakerClient.SendEvent(
-			icebreaker.CandidatesMessage{
+		send := func() error {
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			if !stillCurrent() {
+				return errOutdatedCandidates
+			}
+			return p.sendEvent(icebreaker.CandidatesMessage{
 				BaseEvent: icebreaker.BaseEvent{
 					EventType:   icebreaker.EventKindCandidates,
 					GameID:      p.gameId,
@@ -394,24 +412,23 @@ func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidates
 				Session:    session,
 				Candidates: candidates,
 			})
+		}
 
+		err := send()
+		if errors.Is(err, errOutdatedCandidates) {
+			return // a newer attempt has its own credentials, never send outdated ones
+		}
 		if err != nil {
 			applog.Error("Failed to send candidates",
 				zap.Uint("playerId", p.localUserId),
 				zap.Error(err),
 			)
-			go p.retrySendCandidates(remotePeer, session, candidates, 5, stillCurrent)
+			go p.retrySendCandidates(remotePeer, send, 5)
 		}
 	}
 }
 
-func (p *PeerManager) retrySendCandidates(
-	remote uint,
-	session *icebreaker.IceSession,
-	candidates []string,
-	attempts int,
-	stillCurrent func() bool,
-) {
+func (p *PeerManager) retrySendCandidates(remote uint, send func() error, attempts int) {
 	for i := 0; i < attempts && p.ctx.Err() == nil; i++ {
 		d := time.Second * time.Duration(1<<i) // 1s, 2s, 4s, 8s, 16s
 		select {
@@ -419,20 +436,8 @@ func (p *PeerManager) retrySendCandidates(
 		case <-p.ctx.Done():
 			return
 		}
-		if !stillCurrent() {
-			return // a newer attempt has its own credentials, never send outdated ones
-		}
-		if err := p.icebreakerClient.SendEvent(
-			icebreaker.CandidatesMessage{
-				BaseEvent: icebreaker.BaseEvent{
-					EventType:   icebreaker.EventKindCandidates,
-					GameID:      p.gameId,
-					SenderID:    p.localUserId,
-					RecipientID: &remote,
-				},
-				Session:    session,
-				Candidates: candidates,
-			}); err == nil {
+		err := send()
+		if err == nil || errors.Is(err, errOutdatedCandidates) {
 			return
 		}
 	}
