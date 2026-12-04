@@ -208,13 +208,16 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 	}
 
 	var gathered []string
+	stats := newGatherStats(time.Now())
 	if err := agent.OnCandidate(func(c ice.Candidate) {
 		if c != nil {
 			gathered = append(gathered, c.Marshal())
+			stats.add(c)
 			return
 		}
 
 		// Gathering finished.
+		stats.log(applog.FromContext(p.ctx), p.forceTurnRelay)
 		ufrag, pwd, err := agent.GetLocalUserCredentials()
 		if err != nil {
 			applog.FromContext(p.ctx).Error("Cannot read local ICE credentials", zap.Error(err))
@@ -265,6 +268,7 @@ func (p *Peer) newAgent(iceServers []*stun.URI, localUfrag string) (*ice.Agent, 
 		DisconnectedTimeout: &disconnectedTimeout,
 		FailedTimeout:       &failedTimeout,
 		KeepaliveInterval:   &keepAliveInterval,
+		LoggerFactory:       newPionLoggerFactory(applog.FromContext(p.ctx)),
 	})
 }
 
