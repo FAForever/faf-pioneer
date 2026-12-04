@@ -67,7 +67,9 @@ type Peer struct {
 	closed          bool
 	connCancel      context.CancelFunc
 
-	forceTurnRelay        bool
+	forceTurnRelay bool
+	// gatherDeadline overrides the default gatherDeadline (tests only).
+	gatherDeadline        time.Duration
 	reconnectionScheduled bool
 	reconnectMu           sync.Mutex
 	disabled              bool
@@ -207,17 +209,9 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 		return 0, fmt.Errorf("cannot register state handler: %w", err)
 	}
 
-	var gathered []string
-	stats := newGatherStats(time.Now())
-	if err := agent.OnCandidate(func(c ice.Candidate) {
-		if c != nil {
-			gathered = append(gathered, c.Marshal())
-			stats.add(c)
-			return
-		}
-
-		// Gathering finished.
-		stats.log(applog.FromContext(p.ctx), p.forceTurnRelay)
+	relayOnly := p.forceTurnRelay
+	collector := newCandidateCollector(time.Now())
+	publish := func(candidates []string) {
 		ufrag, pwd, err := agent.GetLocalUserCredentials()
 		if err != nil {
 			applog.FromContext(p.ctx).Error("Cannot read local ICE credentials", zap.Error(err))
@@ -226,8 +220,20 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 		if !p.isCurrentAgent(gen) {
 			return // replaced or closed while gathering, do not publish outdated credentials
 		}
-		p.onCandidatesGathered(&icebreaker.IceSession{Ufrag: ufrag, Pwd: pwd}, gathered,
+		p.onCandidatesGathered(&icebreaker.IceSession{Ufrag: ufrag, Pwd: pwd}, candidates,
 			func() bool { return p.isCurrentAgent(gen) })
+	}
+
+	if err := agent.OnCandidate(func(c ice.Candidate) {
+		if c != nil {
+			collector.add(c)
+			return
+		}
+
+		// Gathering finished.
+		if candidates, ok := collector.takeOnComplete(applog.FromContext(p.ctx), relayOnly); ok {
+			publish(candidates)
+		}
 	}); err != nil {
 		p.closeAgentLocked()
 		return 0, fmt.Errorf("cannot register candidate handler: %w", err)
@@ -242,6 +248,16 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 		p.closeAgentLocked()
 		return 0, fmt.Errorf("cannot gather candidates: %w", err)
 	}
+
+	// Do not let one unreachable STUN/TURN server hold back the candidates we already have.
+	time.AfterFunc(p.effectiveGatherDeadline(), func() {
+		if !p.isCurrentAgent(gen) {
+			return
+		}
+		if candidates, ok := collector.takeOnDeadline(applog.FromContext(p.ctx), relayOnly); ok {
+			publish(candidates)
+		}
+	})
 
 	return gen, nil
 }
@@ -449,6 +465,13 @@ func (p *Peer) forwardGameToIce(ctx context.Context, conn *ice.Conn) {
 			return
 		}
 	}
+}
+
+func (p *Peer) effectiveGatherDeadline() time.Duration {
+	if p.gatherDeadline > 0 {
+		return p.gatherDeadline
+	}
+	return gatherDeadline
 }
 
 func (p *Peer) isCurrentAgent(gen uint64) bool {
