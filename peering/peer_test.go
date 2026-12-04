@@ -37,8 +37,7 @@ func newTestPeer(t *testing.T, ctx context.Context, offerer bool, gameConn *net.
 	proxyPort, err := util.GetFreeUdpPort()
 	require.NoError(t, err)
 
-	gameToIce := make(chan []byte)
-	iceToGame := make(chan []byte)
+	gameToIce, iceToGame := newGamePacketQueues()
 	gamePort := uint(gameConn.LocalAddr().(*net.UDPAddr).Port)
 	proxy, err := moho.NewGameUDPProxy(ctx, gamePort, proxyPort, gameToIce, iceToGame)
 	require.NoError(t, err)
@@ -407,4 +406,58 @@ func TestRelayOnlyAttemptPublishesNoHostOrReflexiveCandidates(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("gathering did not finish")
 	}
+}
+
+// connectTestPeers connects two peers over loopback ICE and returns their games once a datagram made it
+// from game A to game B.
+func connectTestPeers(t *testing.T, ctx context.Context) (gameA, gameB *net.UDPConn, toProxyA *net.UDPAddr) {
+	t.Helper()
+
+	gameA, gameB = listenGame(t), listenGame(t)
+	a := newTestPeer(t, ctx, true, gameA)
+	b := newTestPeer(t, ctx, false, gameB)
+
+	wire(t, a, b)
+
+	require.NoError(t, a.ConnectOnce(nil))
+	requireGameDataArrives(t, a, gameA, gameB)
+	toProxyA = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(a.GetUdpPort())}
+
+	// Drain the greetings still in flight.
+	buffer := make([]byte, 1500)
+	for {
+		_ = gameB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, _, err := gameB.ReadFromUDP(buffer); err != nil {
+			break
+		}
+	}
+	return gameA, gameB, toProxyA
+}
+
+// A burst of game packets, as after the game launches, must not be dropped between ICE and the game.
+func TestBurstOfGamePacketsIsNotDropped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	gameA, gameB, toProxyA := connectTestPeers(t, ctx)
+	require.NoError(t, gameB.SetReadBuffer(4<<20))
+
+	const burst = 200
+	payload := make([]byte, 500)
+	for i := 0; i < burst; i++ {
+		payload[0], payload[1] = byte(i>>8), byte(i)
+		_, err := gameA.WriteToUDP(payload, toProxyA)
+		require.NoError(t, err)
+	}
+
+	received := 0
+	buffer := make([]byte, 1500)
+	for received < burst {
+		_ = gameB.SetReadDeadline(time.Now().Add(time.Second))
+		if _, _, err := gameB.ReadFromUDP(buffer); err != nil {
+			break
+		}
+		received++
+	}
+	require.Equal(t, burst, received, "game packets were dropped between ICE and the game")
 }
