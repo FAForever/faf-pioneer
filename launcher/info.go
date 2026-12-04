@@ -3,6 +3,7 @@ package launcher
 import (
 	"flag"
 	"fmt"
+	"strings"
 )
 
 type Info struct {
@@ -17,6 +18,10 @@ type Info struct {
 	ConsentLogSharing bool
 	LogLevel          int
 	LogPath           string
+	// IgnoredArgs are the arguments the flag parser did not process. Go stops parsing at the first
+	// argument that is not a flag, e.g. the "true" in "--force-turn-relay true", and silently ignores
+	// every flag after it. The access token is redacted.
+	IgnoredArgs []string `json:"-"`
 }
 
 func NewInfoFromFlags() *Info {
@@ -60,7 +65,24 @@ func NewInfoFromFlags() *Info {
 		ConsentLogSharing: *consentLogSharing,
 		LogLevel:          *logLevel,
 		LogPath:           *logPath,
+		IgnoredArgs:       redactAccessToken(flag.Args()),
 	}
+}
+
+// redactAccessToken replaces the value of an access token flag, so ignored arguments can be logged.
+func redactAccessToken(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i, arg := range redacted {
+		name := strings.TrimLeft(arg, "-")
+		switch {
+		case name == "access-token" && strings.HasPrefix(arg, "-") && i+1 < len(redacted):
+			redacted[i+1] = "<redacted>"
+		case strings.HasPrefix(name, "access-token=") && strings.HasPrefix(arg, "-"):
+			redacted[i] = arg[:strings.Index(arg, "=")+1] + "<redacted>"
+		}
+	}
+	return redacted
 }
 
 func (c *Info) Validate() error {
