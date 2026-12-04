@@ -5,6 +5,7 @@ go 1.25.5
 require (
 	github.com/klauspost/compress v1.19.2
 	github.com/pion/ice/v4 v4.4.1
+	github.com/pion/logging v0.2.4
 	github.com/pion/stun/v3 v3.1.7
 	github.com/stretchr/testify v1.12.0
 	go.uber.org/zap v1.28.0
@@ -15,7 +16,6 @@ require (
 require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/pion/dtls/v3 v3.1.5 // indirect
-	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/mdns/v2 v2.1.0 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
