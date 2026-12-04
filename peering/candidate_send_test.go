@@ -21,14 +21,17 @@ type recordingSender struct {
 }
 
 func (r *recordingSender) send(msg icebreaker.EventMessage) error {
-	candidates := msg.(icebreaker.CandidatesMessage)
-	if r.blocking.CompareAndSwap(true, false) {
-		close(r.entered)
-		<-r.block // a slow HTTP request
+	entry := "peerClosing"
+	if candidates, ok := msg.(icebreaker.CandidatesMessage); ok {
+		entry = candidates.Session.Ufrag
+		if r.blocking.CompareAndSwap(true, false) {
+			close(r.entered)
+			<-r.block // a slow HTTP request
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sent = append(r.sent, candidates.Session.Ufrag)
+	r.sent = append(r.sent, entry)
 	return nil
 }
 
@@ -82,4 +85,67 @@ func TestCandidatesOfAnOutdatedAttemptAreNotSent(t *testing.T) {
 	m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return false })
 
 	require.Empty(t, sender.order())
+}
+
+func newBlockingSender() *recordingSender {
+	sender := &recordingSender{block: make(chan struct{}), entered: make(chan struct{})}
+	sender.blocking.Store(true)
+	return sender
+}
+
+// A peer that is removed and created again gets a new Peer, but its sends must still be ordered after the
+// in-flight send of the old one.
+func TestCandidatesOfARecreatedPeerAreSentAfterTheOldPeersInFlightSend(t *testing.T) {
+	sender := newBlockingSender()
+	m := &PeerManager{ctx: context.Background(), sendEvent: sender.send}
+
+	oldDone := make(chan struct{})
+	go func() {
+		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return true })
+		close(oldDone)
+	}()
+	<-sender.entered
+
+	newDone := make(chan struct{})
+	go func() { // the recreated peer has its own callback
+		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "new", Pwd: "p"}, nil, func() bool { return true })
+		close(newDone)
+	}()
+
+	select {
+	case <-newDone:
+		t.Fatal("the recreated peer's send must wait for the old peer's in-flight send")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(sender.block)
+	<-oldDone
+	<-newDone
+	require.Equal(t, []string{"old", "new"}, sender.order())
+}
+
+// Leaving the game must not let an in-flight candidate send arrive after the closing event, as the remote
+// would then create the peer again.
+func TestPeerClosingIsSentAfterInFlightCandidateSends(t *testing.T) {
+	sender := newBlockingSender()
+	m := &PeerManager{ctx: context.Background(), sendEvent: sender.send, peers: map[uint]*Peer{}}
+
+	go m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "inflight", Pwd: "p"}, nil, func() bool { return true })
+	<-sender.entered
+
+	closed := make(chan struct{})
+	go func() {
+		m.HandleGameDisconnected()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+		t.Fatal("the closing event must wait for the in-flight candidate send")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(sender.block)
+	<-closed
+	require.Equal(t, []string{"inflight", "peerClosing"}, sender.order())
 }
