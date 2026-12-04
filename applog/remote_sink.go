@@ -65,7 +65,29 @@ func (rs *remoteSink) process() {
 				rs.flush()
 			}
 		case <-rs.quit:
+			// Entries written right before the shutdown can still be waiting in the channel.
+			rs.drain()
 			rs.flush()
+			return
+		}
+	}
+}
+
+// drain moves the entries still waiting in the channel into the batch, flushing whenever the batch is full.
+func (rs *remoteSink) drain() {
+	for {
+		select {
+		case entry := <-rs.entryChan:
+			entrySize := rs.getEntrySize(entry)
+			if entrySize <= 0 {
+				continue
+			}
+			rs.batch = append(rs.batch, entry)
+			rs.batchSize += entrySize
+			if rs.batchSize >= remoteSinkBatchSizeLimit {
+				rs.flush()
+			}
+		default:
 			return
 		}
 	}

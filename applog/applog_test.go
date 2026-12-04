@@ -14,6 +14,22 @@ import (
 	"time"
 )
 
+// isolateLoggingState restores the global logging state after the test, so that tests calling Shutdown
+// (which stops accepting logs for good) or replacing the loggers do not affect the tests running after them.
+func isolateLoggingState(t *testing.T) {
+	t.Helper()
+	oldLogger := globalLogger
+	oldRemoteSink := remoteSinkInstance
+	oldNoRemote := noRemoteLogger
+	atomic.StoreInt32(&acceptingLogs, 1)
+	t.Cleanup(func() {
+		setLogger(oldLogger)
+		remoteSinkInstance = oldRemoteSink
+		noRemoteLogger = oldNoRemote
+		atomic.StoreInt32(&acceptingLogs, 1)
+	})
+}
+
 func TestInitializeCreatesLogFileAndSetsGlobals(t *testing.T) {
 	// Create temporary directory and switch working one onto that.
 	tmpDir := t.TempDir()
@@ -119,21 +135,22 @@ func (trs *testRemoteSenderGlobal) GetCount() int32 {
 }
 
 func TestLogToRemoteSinkDoesNothingWhenNotAccepting(t *testing.T) {
+	isolateLoggingState(t)
 	// Create test remote sender that will count all entries came to `WriteLogEntryToRemote`.
 	sender := &testRemoteSenderGlobal{}
 
 	// Not set the remote sink instance to above one.
 	remoteSinkInstance = newRemoteSink(sender, remoteSinkMaxLogEntriesBufferSize, getEncoderConfig())
 
-	// Stop accepting new logs.
+	// Stop accepting new logs, and accept them again afterwards so that later tests are not affected.
 	atomic.StoreInt32(&acceptingLogs, 0)
 
-	// Make sure global logger are initialized and not-nil.
-	globalLogger = zap.New(zapcore.NewNopCore())
+	// Make sure global logger are initialized and not-nil, and feeds the remote sink.
+	globalLogger = zap.New(newRemoteCore(zapcore.DebugLevel))
 	setLogger(globalLogger)
 
 	// Test every logging method with message and fields,
-	// we shouldn't see any messages in `testRemoteSenderGlobal` as `logToRemoteSink` call should
+	// we shouldn't see any messages in `testRemoteSenderGlobal` as the remote core should
 	// exit when `acceptingLogs` set to 0.
 	Info("should not be logged remotely", zap.String("key", "value"))
 	Error("should not be logged remotely", zap.String("key", "value"))
@@ -151,6 +168,7 @@ func TestLogToRemoteSinkDoesNothingWhenNotAccepting(t *testing.T) {
 }
 
 func TestLoggingAfterShutdownNonBlocking(t *testing.T) {
+	isolateLoggingState(t)
 	core, observed := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core, zap.AddCaller())
 	setLogger(logger)
@@ -181,6 +199,7 @@ func TestLoggingAfterShutdownNonBlocking(t *testing.T) {
 }
 
 func TestShutdownSetsAcceptingLogs(t *testing.T) {
+	isolateLoggingState(t)
 	core, _ := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core, zap.AddCaller())
 	setLogger(logger)
@@ -194,6 +213,7 @@ func TestShutdownSetsAcceptingLogs(t *testing.T) {
 }
 
 func TestShutdownDoesNotBlock(t *testing.T) {
+	isolateLoggingState(t)
 	core, _ := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core, zap.AddCaller())
 	setLogger(logger)
@@ -211,10 +231,21 @@ func TestShutdownDoesNotBlock(t *testing.T) {
 		close(done)
 	}()
 
+	stopLogging := make(chan struct{})
+	loggingDone := make(chan struct{})
+	defer func() {
+		close(stopLogging)
+		<-loggingDone
+	}()
 	go func() {
+		defer close(loggingDone)
 		for i := 0; i < 100; i++ {
 			Info("post shutdown info", zap.String("k", "v"), zap.Int("i", i))
-			time.Sleep(50 * time.Millisecond)
+			select {
+			case <-stopLogging:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 	}()
 
@@ -226,11 +257,12 @@ func TestShutdownDoesNotBlock(t *testing.T) {
 }
 
 func TestNoNewLogsAfterShutdown(t *testing.T) {
+	isolateLoggingState(t)
 	fakeSender := &testRemoteSenderGlobal{}
 	remoteSinkInstance = newRemoteSink(fakeSender, remoteSinkMaxLogEntriesBufferSize, getEncoderConfig())
 
 	core, _ := observer.New(zapcore.DebugLevel)
-	globalLogger = zap.New(core, zap.AddCaller())
+	globalLogger = zap.New(zapcore.NewTee(core, newRemoteCore(zapcore.DebugLevel)), zap.AddCaller())
 	setLogger(globalLogger)
 
 	// Stop accepting logs before the shutdown.
