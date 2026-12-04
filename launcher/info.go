@@ -3,6 +3,8 @@ package launcher
 import (
 	"flag"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 )
 
@@ -51,7 +53,8 @@ func NewInfoFromFlags() *Info {
 		"",
 		"Directory to the logs, otherwise will use working directory and add 'logs' to that path")
 
-	flag.Parse()
+	// The FAF client passes boolean flags as "--flag true", which flag.Parse would stop at.
+	_ = flag.CommandLine.Parse(normalizeBoolFlagValues(flag.CommandLine, os.Args[1:]))
 
 	return &Info{
 		UserId:            *userId,
@@ -67,6 +70,38 @@ func NewInfoFromFlags() *Info {
 		LogPath:           *logPath,
 		IgnoredArgs:       redactAccessToken(flag.Args()),
 	}
+}
+
+// normalizeBoolFlagValues rewrites "--flag true" and "--flag false" into "--flag=true" and "--flag=false"
+// for the boolean flags of fs. Go's flag package only accepts the "=" form: it would take the separate value
+// as the first non-flag argument, stop parsing there and silently ignore every flag after it.
+func normalizeBoolFlagValues(fs *flag.FlagSet, args []string) []string {
+	normalized := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if i+1 < len(args) && isBoolFlag(fs, arg) {
+			if _, err := strconv.ParseBool(args[i+1]); err == nil {
+				normalized = append(normalized, arg+"="+args[i+1])
+				i++
+				continue
+			}
+		}
+		normalized = append(normalized, arg)
+	}
+	return normalized
+}
+
+// isBoolFlag reports whether arg is "-name" or "--name" (without a value) of a boolean flag of fs.
+func isBoolFlag(fs *flag.FlagSet, arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+		return false
+	}
+	f := fs.Lookup(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"))
+	if f == nil {
+		return false
+	}
+	boolFlag, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && boolFlag.IsBoolFlag()
 }
 
 // redactAccessToken replaces the value of an access token flag, so ignored arguments can be logged.
