@@ -40,6 +40,8 @@ type GameUDPProxy struct {
 	gameBytesReceived    uint64
 	packetLogger         *PacketLogger
 	closeOnce            sync.Once
+	// receiveDone is closed when receiveLoop has returned, the only sender on dataFromGameChannel.
+	receiveDone chan struct{}
 }
 
 func NewGameUDPProxy(
@@ -84,6 +86,7 @@ func NewGameUDPProxy(
 		conn:                conn,
 		dataToGameChannel:   dataToGameChannel,
 		dataFromGameChannel: dataFromGameChannel,
+		receiveDone:         make(chan struct{}),
 	}
 
 	applog.Debug("Running game UDP proxy",
@@ -114,11 +117,15 @@ func (p *GameUDPProxy) Close() {
 			applog.Warn("Error closing UDP connection", zap.Error(err))
 		}
 
+		// Closing the channel while receiveLoop may still send on it would panic: wait for it to return.
+		// Cancelling the context and closing the connection above unblock it.
+		<-p.receiveDone
 		close(p.dataFromGameChannel)
 	})
 }
 
 func (p *GameUDPProxy) receiveLoop() {
+	defer close(p.receiveDone)
 	buffer := make([]byte, receiveBufferSize)
 	for {
 		select {
