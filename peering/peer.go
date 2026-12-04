@@ -22,7 +22,16 @@ const (
 	connectTimeout = 30 * time.Second
 	// gameReadBufferSize must fit any datagram the game sends.
 	gameReadBufferSize = 65535
+	// gamePacketQueueSize is how many game packets may wait between ICE and the game proxy in each direction.
+	// Packets arrive in bursts (e.g. when the game launches); with an unbuffered channel every packet that
+	// arrived while the other side was busy writing the previous one was dropped.
+	gamePacketQueueSize = 256
 )
+
+// newGamePacketQueues creates the queues between the game proxy and ICE (game to ICE, ICE to game).
+func newGamePacketQueues() (chan []byte, chan []byte) {
+	return make(chan []byte, gamePacketQueueSize), make(chan []byte, gamePacketQueueSize)
+}
 
 type PeerMeta interface {
 	IsOfferer() bool
@@ -112,8 +121,7 @@ func CreatePeer(
 
 	applog.FromContext(ctx).Debug("Creating a peer")
 
-	gameToIceChannel := make(chan []byte)
-	iceToGameChannel := make(chan []byte)
+	gameToIceChannel, iceToGameChannel := newGamePacketQueues()
 
 	// `iceToGamePort` is the udp port the game listens on for all peers.
 	// `gameToIcePort` is from where we're proxying all the data to local game port.
@@ -449,7 +457,7 @@ func (p *Peer) forwardIceToGame(ctx context.Context, conn *ice.Conn) {
 		case <-ctx.Done():
 			return
 		default:
-			applog.FromContext(p.ctx).Warn("Dropping received game packet, data to game channel busy")
+			applog.FromContext(p.ctx).Warn("Dropping received game packet, data to game queue full")
 		}
 	}
 }
