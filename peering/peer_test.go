@@ -164,9 +164,34 @@ func TestStalledAttemptWithoutRemoteCandidatesEnds(t *testing.T) {
 	p.mu.Lock()
 	gen := p.agentGen
 	p.mu.Unlock()
-	p.handleStateChange(gen, ice.ConnectionStateClosed)
+	p.endStalledAttempt(gen)
 	require.Equal(t, ice.ConnectionStateClosed, <-states)
 	require.False(t, p.IsConnecting(), "a stalled attempt must not block the next reconnection")
+}
+
+// Candidates that arrive right after the stall timer fired must not dial the closed agent, but be kept for
+// the replacement attempt.
+func TestCandidatesAfterStalledAttemptAreKeptForTheNextAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	require.NoError(t, p.ConnectOnce(nil))
+
+	p.mu.Lock()
+	gen := p.agentGen
+	p.mu.Unlock()
+	p.endStalledAttempt(gen)
+
+	msg := &icebreaker.CandidatesMessage{Session: &icebreaker.IceSession{Ufrag: "u", Pwd: "p"}}
+	require.NoError(t, p.AddCandidates(msg))
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Nil(t, p.agent, "the stalled agent must be closed")
+	require.False(t, p.dialStarted)
+	require.Same(t, msg, p.pendingRemote)
 }
 
 func TestOutdatedAgentIsNotCurrent(t *testing.T) {
