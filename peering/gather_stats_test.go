@@ -48,7 +48,7 @@ func logGatherStats(t *testing.T, relayOnly bool, candidates ...ice.Candidate) o
 	for _, c := range candidates {
 		stats.add(c)
 	}
-	stats.log(zap.New(core), relayOnly)
+	stats.log(zap.New(core), relayOnly, true)
 
 	entries := logs.All()
 	if len(entries) != 1 {
