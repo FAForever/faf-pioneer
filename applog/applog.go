@@ -87,7 +87,6 @@ func Info(msg string, fields ...zapcore.Field) {
 	}
 
 	entry.Write(fields...)
-	logToRemoteSink(entry, fields)
 }
 
 func Warn(msg string, fields ...zapcore.Field) {
@@ -102,7 +101,6 @@ func Warn(msg string, fields ...zapcore.Field) {
 		return
 	}
 	entry.Write(fields...)
-	logToRemoteSink(entry, fields)
 }
 
 func Debug(msg string, fields ...zapcore.Field) {
@@ -117,7 +115,6 @@ func Debug(msg string, fields ...zapcore.Field) {
 		return
 	}
 	entry.Write(fields...)
-	logToRemoteSink(entry, fields)
 }
 
 func Error(msg string, fields ...zapcore.Field) {
@@ -132,26 +129,6 @@ func Error(msg string, fields ...zapcore.Field) {
 		return
 	}
 	entry.Write(fields...)
-	logToRemoteSink(entry, fields)
-}
-
-func logToRemoteSink(entry *zapcore.CheckedEntry, fields []zapcore.Field) {
-	if entry == nil || remoteSinkInstance == nil {
-		return
-	}
-
-	err := remoteSinkInstance.Write(&LogEntry{
-		Entry: &zapcore.Entry{
-			Time:    entry.Time,
-			Level:   entry.Level,
-			Caller:  entry.Caller,
-			Message: entry.Message,
-		},
-		Fields: fields,
-	})
-	if err != nil {
-		NoRemote().Error("remote sink write failed", zap.Error(err))
-	}
 }
 
 func NoRemote() *zap.Logger {
@@ -192,13 +169,17 @@ func Initialize(userId uint, gameId uint64, rawLogLevel int, logPath string) err
 
 	asyncSinks = make([]baseSink, 0, 2)
 	asyncSinks = append(asyncSinks, stdoutAsync)
-	cores := make([]zapcore.Core, 0, 2)
+	cores := make([]zapcore.Core, 0, 3)
 	cores = append(cores, stdoutAsync)
 
 	if fileErr == nil {
 		asyncSinks = append(asyncSinks, fileAsync)
 		cores = append(cores, fileAsync)
 	}
+
+	// The remote core writes nothing until SetRemoteLogSender is called. It must be part of the tee so that
+	// loggers derived from the global logger (FromContext) reach the remote sink as well.
+	cores = append(cores, newRemoteCore(logLevel))
 
 	aggCore := zapcore.NewTee(cores...)
 	globalLogger = zap.New(aggCore, opts...).With(
@@ -280,7 +261,7 @@ func SetRemoteLogSender(sender RemoteLogSender) {
 		}
 
 		if foundIndex != -1 {
-			slices.Delete(asyncSinks, foundIndex, foundIndex+1)
+			asyncSinks = slices.Delete(asyncSinks, foundIndex, foundIndex+1)
 		}
 	}
 

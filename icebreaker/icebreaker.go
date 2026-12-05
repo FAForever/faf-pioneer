@@ -16,6 +16,10 @@ import (
 
 const defaultAddressRegistrationTimeout = 5 * time.Second
 
+// defaultEventRequestTimeout bounds posting one event. Candidate sends to a player are serialised and the
+// shutdown waits for them, so a request without a deadline could block both forever.
+const defaultEventRequestTimeout = 10 * time.Second
+
 type addressRegistrationClient struct {
 	addressFamily string
 	httpClient    *resty.Client
@@ -29,6 +33,7 @@ type Client struct {
 	httpClient                 *resty.Client
 	addressRegistrationClients []addressRegistrationClient
 	addressRegistrationTimeout time.Duration
+	eventRequestTimeout        time.Duration
 	ctx                        context.Context
 }
 
@@ -44,6 +49,7 @@ func NewClient(ctx context.Context, apiRoot string, gameId uint64, accessToken s
 			{addressFamily: "IPv6", httpClient: newHTTPClient(accessToken, "tcp6")},
 		},
 		addressRegistrationTimeout: defaultAddressRegistrationTimeout,
+		eventRequestTimeout:        defaultEventRequestTimeout,
 		ctx:                        ctx,
 	}
 
@@ -120,7 +126,7 @@ func (c *Client) WriteLogEntryToRemote(entries []*applog.LogEntry) error {
 	return nil
 }
 
-func (c *Client) withSessionToken() error {
+func (c *Client) withSessionToken(ctx context.Context) error {
 	if c.sessionToken != "" {
 		return nil
 	}
@@ -135,7 +141,7 @@ func (c *Client) withSessionToken() error {
 
 	// Make the POST request with JSON payload and Authorization header
 	resp, err := c.httpClient.R().
-		SetContext(c.ctx).
+		SetContext(ctx).
 		SetAuthToken(c.accessToken).
 		SetContentType("application/json").
 		SetBody(requestData).
@@ -157,7 +163,7 @@ func (c *Client) withSessionToken() error {
 
 func (c *Client) GetGameSession() (*SessionGameResponse, error) {
 	applog.Info("Getting game session id from ICE-Breaker API")
-	err := c.withSessionToken()
+	err := c.withSessionToken(c.ctx)
 
 	if err != nil {
 		return nil, err
@@ -206,27 +212,37 @@ func (c *Client) registerAddresses() {
 				SetAuthToken(c.sessionToken).
 				Post(url)
 			if err != nil {
-				applog.Debug(
-					"Could not register client address with ICE-Breaker API",
+				// Expected for an address family the client has no connectivity for (e.g. no IPv6).
+				applog.Info(
+					"Could not register "+registrationClient.addressFamily+" client address with ICE-Breaker API",
 					zap.String("addressFamily", registrationClient.addressFamily),
 					zap.Error(err),
 				)
 				return
 			}
 			if resp.StatusCode() != http.StatusNoContent {
-				applog.Debug(
-					"ICE-Breaker API rejected client address registration",
+				// The firewall will not let this address reach the STUN/TURN servers.
+				applog.Warn(
+					"ICE-Breaker API rejected "+registrationClient.addressFamily+" client address registration",
 					zap.String("addressFamily", registrationClient.addressFamily),
 					zap.String("status", resp.Status()),
 				)
+				return
 			}
+			applog.Info(
+				"Registered "+registrationClient.addressFamily+" client address with ICE-Breaker API",
+				zap.String("addressFamily", registrationClient.addressFamily),
+			)
 		}()
 	}
 	waitGroup.Wait()
 }
 
 func (c *Client) SendEvent(msg EventMessage) error {
-	err := c.withSessionToken()
+	ctx, cancel := context.WithTimeout(c.ctx, c.eventRequestTimeout)
+	defer cancel()
+
+	err := c.withSessionToken(ctx)
 
 	if err != nil {
 		return err
@@ -239,7 +255,7 @@ func (c *Client) SendEvent(msg EventMessage) error {
 
 	// Make the POST request with JSON payload and Authorization header
 	resp, err := c.httpClient.R().
-		SetContext(c.ctx).
+		SetContext(ctx).
 		SetAuthToken(c.sessionToken).
 		SetContentType("application/json").
 		SetBody(msg).
@@ -257,7 +273,7 @@ func (c *Client) SendEvent(msg EventMessage) error {
 }
 
 func (c *Client) Listen(channel chan EventMessage) (bool, error) {
-	err := c.withSessionToken()
+	err := c.withSessionToken(c.ctx)
 
 	if err != nil {
 		return false, err

@@ -25,6 +25,14 @@ func main() {
 	defer applog.Shutdown()
 	defer util.WrapAppContextCancelExitMessage(ctx, "Adapter")
 
+	if len(info.IgnoredArgs) > 0 {
+		applog.Warn(
+			"Ignored command line arguments: parsing stops at the first argument that is not a flag. "+
+				"Boolean flags take no separate value, use --flag or --flag=true",
+			zap.Strings("ignoredArgs", info.IgnoredArgs),
+		)
+	}
+
 	if err = info.Validate(); err != nil {
 		applog.Error("Failed to validate command line arguments", zap.Error(err))
 		return

@@ -1,20 +1,25 @@
-package webrtc
+package peering
 
 import (
 	"context"
+	"errors"
 	"faf-pioneer/applog"
 	"faf-pioneer/gpgnet"
 	"faf-pioneer/icebreaker"
 	"faf-pioneer/launcher"
 	"faf-pioneer/util"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/ice/v4"
+	"github.com/pion/stun/v3"
 	"go.uber.org/zap"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-type onPeerCandidatesGatheredCallback = func(*webrtc.SessionDescription, []webrtc.ICECandidate)
+// stillCurrent reports whether the ICE attempt that produced the session is still the active one.
+type onPeerCandidatesGatheredCallback = func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool)
 
 const (
 	maxLobbyPeers = 30
@@ -42,14 +47,22 @@ type PeerHandler interface {
 }
 
 type PeerManager struct {
-	ctx                  context.Context
-	localUserId          uint
-	gameId               uint64
-	peersMu              sync.Mutex
-	peers                map[uint]*Peer
-	icebreakerClient     *icebreaker.Client
+	ctx              context.Context
+	localUserId      uint
+	gameId           uint64
+	peersMu          sync.Mutex
+	peers            map[uint]*Peer
+	icebreakerClient *icebreaker.Client
+	// sendEvent posts an event to ICE-Breaker (icebreakerClient.SendEvent, replaceable in tests).
+	sendEvent func(icebreaker.EventMessage) error
+	// candidateSendLocks holds one *sync.Mutex per remote player id. It outlives the Peer, so sends stay
+	// ordered when a peer is removed and created again, and the closing event can wait for them.
+	candidateSendLocks sync.Map
+	// attemptCounters holds one *atomic.Uint32 per remote player id, numbering our ICE offers to that player.
+	// Like the send locks it outlives the Peer, so attempt numbers never repeat within one game.
+	attemptCounters      sync.Map
 	icebreakerEvents     <-chan icebreaker.EventMessage
-	turnServer           []webrtc.ICEServer
+	turnServer           []*stun.URI
 	gameUdpPort          uint
 	forceTurnRelay       bool
 	reconnectionRequests chan uint
@@ -62,7 +75,7 @@ func NewPeerManager(
 	launcherInfo *launcher.Info,
 	sessionInfo *icebreaker.SessionGameResponse,
 	gameUdpPort uint,
-	turnServer []webrtc.ICEServer,
+	turnServer []*stun.URI,
 	icebreakerEvents <-chan icebreaker.EventMessage,
 	gpgNetToGameChannel chan<- gpgnet.Message,
 ) *PeerManager {
@@ -83,6 +96,8 @@ func NewPeerManager(
 	// Note:
 	// Setting maxLobbyPeers for `reconnectionRequests` initial capacity does not bound its size:
 	// maps grow to accommodate the number of items stored in them.
+
+	peerManager.sendEvent = icebreakerClient.SendEvent
 
 	return &peerManager
 }
@@ -135,8 +150,12 @@ func (p *PeerManager) handleReconnection(playerId uint) {
 	}
 	p.peersMu.Unlock()
 
-	if peer.IsActive() || (peer.connection != nil &&
-		peer.connection.ConnectionState() == webrtc.PeerConnectionStateConnecting) {
+	// The request is consumed. Clear the flag so a failure of this attempt can schedule the next one.
+	peer.reconnectMu.Lock()
+	peer.reconnectionScheduled = false
+	peer.reconnectMu.Unlock()
+
+	if peer.IsActive() || peer.IsConnecting() {
 		applog.Info("Peer already active/connecting, skipping reconnection", zap.Uint("peer", playerId))
 		return
 	}
@@ -161,18 +180,18 @@ func (p *PeerManager) handleReconnection(playerId uint) {
 	applog.Info("Peer connected successfully", zap.Uint("peer", playerId))
 }
 
+// scheduleReconnection queues a new ICE attempt. Only the offerer starts attempts: the answerer answers the
+// offerer's next offer instead.
 func (p *PeerManager) scheduleReconnection(playerId uint) {
 	p.peersMu.Lock()
 	peer, ok := p.peers[playerId]
 	p.peersMu.Unlock()
-	if !ok || peer.IsDisabled() {
+	if !ok || peer.IsDisabled() || !peer.IsOfferer() {
 		return
 	}
 
 	peer.reconnectMu.Lock()
-	if peer.reconnectionScheduled ||
-		(peer.connection != nil &&
-			peer.connection.ConnectionState() == webrtc.PeerConnectionStateConnecting) {
+	if peer.reconnectionScheduled || peer.IsConnecting() {
 		peer.reconnectMu.Unlock()
 		return
 	}
@@ -198,8 +217,8 @@ func (p *PeerManager) handleIceBreakerEvent(msg icebreaker.EventMessage) {
 	case *icebreaker.CandidatesMessage:
 		applog.Info("Received CandidatesMessage", zap.Any("event", event))
 
-		peer := p.peers[event.SenderID]
-		if peer == nil {
+		peer, ok := p.GetPeerById(event.SenderID)
+		if !ok {
 			peer = p.addPeerIfMissing(event.SenderID)
 			if peer == nil {
 				applog.Error("Peer still nil after adding it as missing one")
@@ -207,23 +226,11 @@ func (p *PeerManager) handleIceBreakerEvent(msg icebreaker.EventMessage) {
 			}
 		}
 
-		if peer.connection == nil {
-			applog.Warn("Peer connection is not initialized yet")
-			go func() {
-				time.Sleep(time.Millisecond * 500)
-				p.handleIceBreakerEvent(msg)
-			}()
-			return
-		}
-
-		if peer.connection.ICEConnectionState() != webrtc.ICEConnectionStateConnected {
-			err := peer.AddCandidates(event.Session, event.Candidates)
-			if err != nil {
-				applog.FromContext(peer.ctx).Error(
-					"Could not add candidate to active peer connection",
-					zap.Error(err),
-				)
-			}
+		if err := peer.AddCandidates(event); err != nil {
+			applog.FromContext(peer.ctx).Error(
+				"Could not use candidates of remote peer",
+				zap.Error(err),
+			)
 		}
 	case *icebreaker.PeerClosingMessage:
 		applog.Info("Peer connection closed", zap.Any("event", event))
@@ -312,10 +319,10 @@ func (p *PeerManager) addPeerIfMissing(playerId uint) *Peer {
 	p.peers[playerId] = newPeer
 	p.peersMu.Unlock()
 
-	// Initiate connection in async manner instantly.
-	go func() {
-		p.reconnectPeer(playerId)
-	}()
+	// The offerer sends its offer right away, the answerer waits for it.
+	if isOfferer {
+		go p.reconnectPeer(playerId)
+	}
 
 	applog.Debug("Peer successfully created", zap.Uint("playerId", playerId))
 	return newPeer
@@ -337,133 +344,112 @@ func (p *PeerManager) reconnectPeer(playerId uint) {
 	applog.Info("Peer connected on initial attempt", zap.Uint("peer", playerId))
 }
 
-func (p *PeerManager) onPeerStateChanged(peer *Peer, state webrtc.PeerConnectionState) {
+func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) {
 	applog.FromContext(peer.ctx).Info(
 		"Peer connection state has changed",
 		zap.String("state", state.String()),
 	)
 
 	switch state {
-	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-		select {
-		case <-peer.localAddrReady:
-		default:
-			peer.localAddrReadyOnce.Do(func() {
-				close(peer.localAddrReady)
-			})
+	case ice.ConnectionStateFailed, ice.ConnectionStateClosed:
+		if !peer.IsOfferer() {
+			applog.FromContext(peer.ctx).Info("Peer connection failed or closed, waiting for the next offer")
+			return
 		}
-
 		applog.FromContext(peer.ctx).Info(
 			"Peer connection failed or closed, scheduling immediate reconnection")
 
-		if state == webrtc.PeerConnectionStateFailed && peer.forceTurnRelay {
-			applog.FromContext(peer.ctx).Info("Switching to fallback relay All policy")
-			peer.forceTurnRelay = false
-		}
-
-		//peer.reconnectMu.Lock()
-		//peer.reconnectionScheduled = false
-		//peer.reconnectMu.Unlock()
-
+		// A failed relay-only attempt is retried relay-only: falling back to host or server reflexive
+		// candidates would reveal the addresses that force relay is meant to keep private.
 		p.scheduleReconnection(peer.PeerId())
-		break
-	case webrtc.PeerConnectionStateDisconnected:
-		// WebRTC documentation saying:
-		// The ICE Agent has determined that connectivity is currently lost for this RTCIceTransport.
-		// This is a transient state that may trigger intermittently (and resolve itself without action)
-		// on a flaky network.
-		// However:
-		// The way this state is determined is implementation dependent.
-		// Suggesting to handle reconnection only on Failed or Closed state instead.
+	case ice.ConnectionStateDisconnected:
+		// The ICE agent noticed that no traffic arrives anymore. This can be transient on a flaky network,
+		// so we wait for either recovery or the failed state (after peerFailedTimeout) to reconnect.
 		applog.FromContext(peer.ctx).Info("Peer disconnected, waiting to see if it recovers")
-		break
-
-	case webrtc.PeerConnectionStateConnected:
+	case ice.ConnectionStateConnected, ice.ConnectionStateCompleted:
+		peer.reconnectMu.Lock()
 		peer.reconnectionScheduled = false
+		peer.reconnectMu.Unlock()
 
-		// Theoretically there could be a situation when `webrtc.PeerConnection` does not gather
-		// statistics yet when we entered `Connected` state as a webrtc.ICECandidatePairStats might be in a
-		// webrtc.StatsICECandidatePairStateInProgress state here.
-
-		var pair webrtc.ICECandidatePairStats
-		candidates := make(map[string]webrtc.ICECandidateStats)
-
-		for _, s := range peer.connection.GetStats() {
-			switch stat := s.(type) {
-			case webrtc.ICECandidateStats:
-				candidates[stat.ID] = stat
-			case webrtc.ICECandidatePairStats:
-				if stat.State == webrtc.StatsICECandidatePairStateSucceeded {
-					pair = stat
-				}
-			default:
-			}
-		}
-
-		applog.Debug("Candidate pairs received, updating map")
-
-		localCandidate, okLocal := candidates[pair.LocalCandidateID]
-		remoteCandidate, okRemote := candidates[pair.RemoteCandidateID]
-		if !okLocal || !okRemote {
-			applog.FromContext(peer.ctx).Error("Could not find candidate pair in peer stats")
+		local, remote, ok := peer.SelectedPair()
+		if !ok {
+			applog.FromContext(peer.ctx).Error("Could not find selected candidate pair of peer")
 			return
 		}
 
-		// Ignoring resolve error as it shouldn't really happen as WebRTC will be putting
-		// a valid IP address here.
-		localAddress, _ := net.ResolveIPAddr("ip", localCandidate.IP)
-		remoteAddress, _ := net.ResolveIPAddr("ip", remoteCandidate.IP)
-
-		peer.localAddress = localAddress
-		peer.remoteAddress = remoteAddress
-		peer.localAddrReadyOnce.Do(func() {
-			close(peer.localAddrReady)
-		})
-
 		applog.FromContext(peer.ctx).Info(
-			"Local candidate",
-			zap.Any("candidate", localCandidate),
+			"Selected candidate pair",
+			zap.String("localType", local.Type().String()),
+			zap.String("local", net.JoinHostPort(local.Address(), strconv.Itoa(local.Port()))),
+			zap.String("remoteType", remote.Type().String()),
+			zap.String("remote", net.JoinHostPort(remote.Address(), strconv.Itoa(remote.Port()))),
 		)
-		applog.FromContext(peer.ctx).Info(
-			"Remote candidate",
-			zap.Any("candidate", remoteCandidate),
-		)
-		break
 	default:
-		break
 	}
 }
 
+// errOutdatedCandidates is returned for candidates of an ICE attempt that was replaced or closed meanwhile.
+var errOutdatedCandidates = errors.New("ICE attempt is no longer current")
+
 func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidatesGatheredCallback {
-	return func(description *webrtc.SessionDescription, candidates []webrtc.ICECandidate) {
-		err := p.icebreakerClient.SendEvent(
-			icebreaker.CandidatesMessage{
+	// Serialises the candidate sends to one remote player. The currency check runs under the same lock as
+	// the send, so a slow send of an outdated attempt cannot reach the remote after the newer attempt's send:
+	// the newer send waits for it and the remote applies the newest credentials last.
+	sendMu := p.candidateSendLock(remotePeer)
+
+	return func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool) {
+		send := func() error {
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			if !stillCurrent() {
+				return errOutdatedCandidates
+			}
+			return p.sendEvent(icebreaker.CandidatesMessage{
 				BaseEvent: icebreaker.BaseEvent{
 					EventType:   icebreaker.EventKindCandidates,
 					GameID:      p.gameId,
 					SenderID:    p.localUserId,
 					RecipientID: &remotePeer,
 				},
-				Session:    description,
+				Session:    session,
 				Candidates: candidates,
 			})
+		}
 
+		err := send()
+		if errors.Is(err, errOutdatedCandidates) {
+			return // a newer attempt has its own credentials, never send outdated ones
+		}
 		if err != nil {
 			applog.Error("Failed to send candidates",
 				zap.Uint("playerId", p.localUserId),
 				zap.Error(err),
 			)
-			go p.retrySendCandidates(remotePeer, description, candidates, 5)
+			go p.retrySendCandidates(remotePeer, send, 5)
 		}
 	}
 }
 
-func (p *PeerManager) retrySendCandidates(
-	remote uint,
-	desc *webrtc.SessionDescription,
-	candidates []webrtc.ICECandidate,
-	attempts int,
-) {
+func (p *PeerManager) attemptCounter(remotePeer uint) *atomic.Uint32 {
+	counter, _ := p.attemptCounters.LoadOrStore(remotePeer, &atomic.Uint32{})
+	return counter.(*atomic.Uint32)
+}
+
+func (p *PeerManager) candidateSendLock(remotePeer uint) *sync.Mutex {
+	lock, _ := p.candidateSendLocks.LoadOrStore(remotePeer, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+// awaitInFlightCandidateSends returns once no candidate send that started before is still running.
+func (p *PeerManager) awaitInFlightCandidateSends() {
+	p.candidateSendLocks.Range(func(_, lock any) bool {
+		lock.(*sync.Mutex).Lock()
+		lock.(*sync.Mutex).Unlock() //nolint:staticcheck // waiting for the holder is the point
+		return true
+	})
+}
+
+func (p *PeerManager) retrySendCandidates(remote uint, send func() error, attempts int) {
 	for i := 0; i < attempts && p.ctx.Err() == nil; i++ {
 		d := time.Second * time.Duration(1<<i) // 1s, 2s, 4s, 8s, 16s
 		select {
@@ -471,17 +457,8 @@ func (p *PeerManager) retrySendCandidates(
 		case <-p.ctx.Done():
 			return
 		}
-		if err := p.icebreakerClient.SendEvent(
-			icebreaker.CandidatesMessage{
-				BaseEvent: icebreaker.BaseEvent{
-					EventType:   icebreaker.EventKindCandidates,
-					GameID:      p.gameId,
-					SenderID:    p.localUserId,
-					RecipientID: &remote,
-				},
-				Session:    desc,
-				Candidates: candidates,
-			}); err == nil {
+		err := send()
+		if err == nil || errors.Is(err, errOutdatedCandidates) {
 			return
 		}
 	}
@@ -489,11 +466,23 @@ func (p *PeerManager) retrySendCandidates(
 }
 
 func (p *PeerManager) HandleGameDisconnected() {
+	p.peersMu.Lock()
+	peers := make([]*Peer, 0, len(p.peers))
 	for _, peer := range p.peers {
+		peers = append(peers, peer)
+	}
+	p.peersMu.Unlock()
+
+	for _, peer := range peers {
 		_ = peer.Close()
 	}
 
-	err := p.icebreakerClient.SendEvent(
+	// The closed peers are no longer current, so later candidate sends stop at their currency check. A send
+	// still in flight must reach the remotes before the closing event: arriving after it, it would make them
+	// create this peer again.
+	p.awaitInFlightCandidateSends()
+
+	err := p.sendEvent(
 		icebreaker.PeerClosingMessage{
 			BaseEvent: icebreaker.BaseEvent{
 				EventType: icebreaker.EventKindPeerClosing,

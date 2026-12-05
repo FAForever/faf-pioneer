@@ -3,6 +3,9 @@ package launcher
 import (
 	"flag"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 )
 
 type Info struct {
@@ -17,6 +20,10 @@ type Info struct {
 	ConsentLogSharing bool
 	LogLevel          int
 	LogPath           string
+	// IgnoredArgs are the arguments the flag parser did not process. Go stops parsing at the first
+	// argument that is not a flag, e.g. the "true" in "--force-turn-relay true", and silently ignores
+	// every flag after it. The access token is redacted.
+	IgnoredArgs []string `json:"-"`
 }
 
 func NewInfoFromFlags() *Info {
@@ -35,7 +42,8 @@ func NewInfoFromFlags() *Info {
 	gpgNetClientPort := flag.Uint(
 		"gpgnet-client-port", 0, "The port which on which the parent FAF client listens on")
 	forceTurnRelay := flag.Bool(
-		"force-turn-relay", false, "Force TURN relay using WebRTC")
+		"force-turn-relay", false, "Force TURN relay: only relay candidates are gathered and sent, never host or server "+
+			"reflexive ones. If TURN is unreachable, the connection fails instead of falling back")
 	consentLogSharing := flag.Bool(
 		"consent-log-sharing", false, "Consent log sharing")
 	logLevel := flag.Int(
@@ -45,7 +53,8 @@ func NewInfoFromFlags() *Info {
 		"",
 		"Directory to the logs, otherwise will use working directory and add 'logs' to that path")
 
-	flag.Parse()
+	// The FAF client passes boolean flags as "--flag true", which flag.Parse would stop at.
+	_ = flag.CommandLine.Parse(normalizeBoolFlagValues(flag.CommandLine, os.Args[1:]))
 
 	return &Info{
 		UserId:            *userId,
@@ -59,7 +68,70 @@ func NewInfoFromFlags() *Info {
 		ConsentLogSharing: *consentLogSharing,
 		LogLevel:          *logLevel,
 		LogPath:           *logPath,
+		IgnoredArgs:       redactAccessToken(flag.Args()),
 	}
+}
+
+// normalizeBoolFlagValues rewrites "--flag true" and "--flag false" into "--flag=true" and "--flag=false"
+// for the boolean flags of fs. Go's flag package only accepts the "=" form: it would take the separate value
+// as the first non-flag argument, stop parsing there and silently ignore every flag after it.
+//
+// It walks the arguments the way the flag package parses them, so the value of a non-boolean flag is never
+// rewritten (in "--log-path --force-turn-relay false", "--force-turn-relay" is the log path), and everything
+// from the first non-flag argument or "--" on is left alone.
+func normalizeBoolFlagValues(fs *flag.FlagSet, args []string) []string {
+	normalized := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			return append(normalized, args[i:]...) // the flag package stops parsing here
+		}
+
+		normalized = append(normalized, arg)
+		if strings.Contains(arg, "=") || i+1 >= len(args) {
+			continue
+		}
+
+		f := fs.Lookup(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"))
+		switch {
+		case f == nil:
+			// Unknown flag, the flag package reports it.
+		case isBoolValue(f):
+			if _, err := strconv.ParseBool(args[i+1]); err == nil {
+				normalized[len(normalized)-1] = arg + "=" + args[i+1]
+				i++
+			}
+		default:
+			normalized = append(normalized, args[i+1]) // the value of the flag, whatever it looks like
+			i++
+		}
+	}
+	return normalized
+}
+
+func isBoolValue(f *flag.Flag) bool {
+	boolFlag, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && boolFlag.IsBoolFlag()
+}
+
+// redactAccessToken replaces the value of an access token flag, so ignored arguments can be logged. It reads
+// the original arguments, so a redacted value never hides the next access token flag.
+func redactAccessToken(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i, arg := range args {
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		switch {
+		case name == "access-token" && i+1 < len(args):
+			redacted[i+1] = "<redacted>"
+		case strings.HasPrefix(name, "access-token="):
+			redacted[i] = arg[:strings.Index(arg, "=")+1] + "<redacted>"
+		}
+	}
+	return redacted
 }
 
 func (c *Info) Validate() error {
