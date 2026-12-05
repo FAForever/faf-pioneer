@@ -461,3 +461,40 @@ func TestBurstOfGamePacketsIsNotDropped(t *testing.T) {
 	}
 	require.Equal(t, burst, received, "game packets were dropped between ICE and the game")
 }
+
+// When Dial/Accept give up, the agent must be closed: pion would keep checking and could still connect, and the
+// remote would then send game data that nothing here forwards to the game.
+func TestTimedOutAttemptClosesItsAgent(t *testing.T) {
+	previous := connectTimeout
+	connectTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { connectTimeout = previous })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	states := make(chan ice.ConnectionState, 8)
+	p := newTestPeer(t, ctx, false, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) { states <- s }
+
+	// An offer without candidates: Accept can never connect and times out.
+	ufrag, err := newAttemptUfrag(ufragRoleOffer, 1)
+	require.NoError(t, err)
+	require.NoError(t, p.AddCandidates(&icebreaker.CandidatesMessage{
+		Session: &icebreaker.IceSession{Ufrag: ufrag, Pwd: "offerpasswordofferpassword"},
+	}))
+
+	deadline := time.After(5 * time.Second)
+	for failed := false; !failed; {
+		select {
+		case s := <-states:
+			failed = s == ice.ConnectionStateFailed
+		case <-deadline:
+			t.Fatal("the timed-out attempt was not reported as failed")
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Nil(t, p.agent, "the timed-out agent must be closed")
+}

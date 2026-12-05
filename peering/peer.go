@@ -17,9 +17,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// connectTimeout is the time we give a single ICE attempt to find a working candidate pair (a variable for tests).
+var connectTimeout = 30 * time.Second
+
 const (
-	// connectTimeout is the time we give a single ICE attempt to find a working candidate pair.
-	connectTimeout = 30 * time.Second
 	// gameReadBufferSize must fit any datagram the game sends.
 	gameReadBufferSize = 65535
 	// gamePacketQueueSize is how many game packets may wait between ICE and the game proxy in each direction.
@@ -424,9 +425,15 @@ func (p *Peer) connect(agent *ice.Agent, gen uint64, remoteUfrag, remotePwd stri
 		return
 	}
 	if err != nil {
+		// Dial/Accept only stop waiting: the agent would keep running its connectivity checks and could still
+		// connect. The remote would then forward game data to us while nothing here forwards it to the game,
+		// and as the remote sees a working connection nobody would start a new attempt. Close the agent.
+		p.closeAgentLocked()
 		p.mu.Unlock()
 		applog.FromContext(p.ctx).Warn("ICE connect failed", zap.Error(err))
-		p.handleStateChange(gen, ice.ConnectionStateFailed)
+		if p.onStateChanged != nil {
+			p.onStateChanged(p, ice.ConnectionStateFailed)
+		}
 		return
 	}
 
