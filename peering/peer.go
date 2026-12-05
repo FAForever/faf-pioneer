@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"faf-pioneer/applog"
@@ -31,11 +32,17 @@ type PeerMeta interface {
 
 // Peer is the plain ICE connection to one remote player. There is no WebRTC peer connection: each
 // attempt is a single ice.Agent and the game datagrams are sent as-is over the selected candidate pair.
+//
+// The roles are strict, as in the Java ICE adapter: the offerer starts every attempt (ConnectOnce) and sends
+// an offer, the answerer creates its agent only when an offer arrives and answers it. An answer never causes
+// a new offer, so outdated credentials cost at most one failed attempt and never start a restart loop.
 type Peer struct {
 	offerer bool
 	peerId  uint
 	ctx     context.Context
 	udpPort uint
+	// iceServers are the STUN/TURN servers the answerer gathers with when an offer arrives.
+	iceServers []*stun.URI
 
 	gameToIceChannel chan []byte
 	iceToGameChannel chan []byte
@@ -43,16 +50,20 @@ type Peer struct {
 
 	onCandidatesGathered func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool)
 	onStateChanged       func(peer *Peer, state ice.ConnectionState)
-	onRemoteRestarted    func(peer *Peer)
+
+	// attempts numbers the offers to this remote player. It outlives the Peer (see PeerManager.attemptCounter),
+	// so a late answer for a removed peer cannot match an attempt of the peer created again.
+	attempts *atomic.Uint32
 
 	// mu guards the per-attempt state below. Never call out to the PeerManager while holding it.
-	mu              sync.Mutex
-	agent           *ice.Agent
-	agentGen        uint64
+	mu       sync.Mutex
+	agent    *ice.Agent
+	agentGen uint64
+	// attempt is the attempt number of the current agent: the one we offered, or the one of the offer we answer.
+	attempt         uint32
 	state           ice.ConnectionState
 	dialStarted     bool
 	usedRemoteUfrag string
-	pendingRemote   *icebreaker.CandidatesMessage
 	closed          bool
 	connCancel      context.CancelFunc
 
@@ -125,14 +136,19 @@ func CreatePeer(
 		gameDataProxy:        gameUdpProxy,
 		onCandidatesGathered: peerManager.onPeerCandidatesGathered(peerId),
 		onStateChanged:       peerManager.onPeerStateChanged,
-		onRemoteRestarted:    peerManager.scheduleReconnectionForPeer,
+		attempts:             peerManager.attemptCounter(peerId),
+		iceServers:           peerManager.turnServer,
 		forceTurnRelay:       peerManager.forceTurnRelay,
 	}, nil
 }
 
-// ConnectOnce starts a fresh ICE attempt: a new agent gathers candidates, which are published through
-// onCandidatesGathered. As soon as the remote candidates are known the agent connects.
+// ConnectOnce starts a fresh ICE attempt of the offerer: a new agent gathers candidates, which are published
+// as the offer through onCandidatesGathered. As soon as the answer arrives the agent connects. The answerer
+// never starts attempts, it answers the offers in AddCandidates.
 func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
+	if !p.offerer {
+		return errors.New("only the offerer starts ICE attempts")
+	}
 	if p.IsDisabled() {
 		return errors.New("peer is disabled")
 	}
@@ -145,20 +161,41 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 		return errors.New("peer is closed")
 	}
 
+	gen, err := p.startAttemptLocked(iceServers, ufragRoleOffer, p.attempts.Add(1))
+	if err != nil {
+		return err
+	}
+
+	// If the answer never reaches us (signalling down on either side, or the remote cannot gather) no connect
+	// attempt would start and nothing would ever replace this agent. End the attempt then, so that a
+	// reconnection gets scheduled.
+	time.AfterFunc(connectTimeout, func() { p.endStalledAttempt(gen) })
+	return nil
+}
+
+// startAttemptLocked replaces the current agent with a new one for the given attempt and starts gathering.
+// The gathered candidates are published with the role (offer or answer) and attempt number in the ufrag.
+func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uint32) (uint64, error) {
 	p.closeAgentLocked()
 
-	agent, err := p.newAgent(iceServers)
+	localUfrag, err := newAttemptUfrag(role, attempt)
+	if err != nil {
+		return 0, err
+	}
+
+	agent, err := p.newAgent(iceServers, localUfrag)
 	if err != nil && p.forceTurnRelay {
 		// Never fall back to host or server reflexive candidates: force relay keeps the addresses private.
-		return fmt.Errorf("cannot create relay-only ICE agent (no usable TURN server?): %w", err)
+		return 0, fmt.Errorf("cannot create relay-only ICE agent (no usable TURN server?): %w", err)
 	}
 	if err != nil {
-		return fmt.Errorf("cannot create ICE agent: %w", err)
+		return 0, fmt.Errorf("cannot create ICE agent: %w", err)
 	}
 
 	p.agentGen++
 	gen := p.agentGen
 	p.agent = agent
+	p.attempt = attempt
 	p.state = ice.ConnectionStateNew
 	p.dialStarted = false
 	p.usedRemoteUfrag = ""
@@ -167,7 +204,7 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 		p.handleStateChange(gen, state)
 	}); err != nil {
 		p.closeAgentLocked()
-		return fmt.Errorf("cannot register state handler: %w", err)
+		return 0, fmt.Errorf("cannot register state handler: %w", err)
 	}
 
 	var gathered []string
@@ -190,29 +227,23 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 			func() bool { return p.isCurrentAgent(gen) })
 	}); err != nil {
 		p.closeAgentLocked()
-		return fmt.Errorf("cannot register candidate handler: %w", err)
+		return 0, fmt.Errorf("cannot register candidate handler: %w", err)
 	}
 
-	applog.FromContext(p.ctx).Info("Gathering ICE candidates", zap.Bool("relayOnly", p.forceTurnRelay))
+	applog.FromContext(p.ctx).Info("Gathering ICE candidates",
+		zap.Bool("relayOnly", p.forceTurnRelay),
+		zap.Uint32("attempt", attempt),
+		zap.String("role", string(role)),
+	)
 	if err := agent.GatherCandidates(); err != nil {
 		p.closeAgentLocked()
-		return fmt.Errorf("cannot gather candidates: %w", err)
+		return 0, fmt.Errorf("cannot gather candidates: %w", err)
 	}
 
-	// If the candidates never reach us (signalling down on either side) no connect attempt would start and
-	// nothing would ever replace this agent. End the attempt then, so that a reconnection gets scheduled.
-	time.AfterFunc(connectTimeout, func() { p.endStalledAttempt(gen) })
-
-	// The remote already sent us its candidates while we had no agent.
-	if pending := p.pendingRemote; pending != nil {
-		p.pendingRemote = nil
-		return p.startConnectLocked(pending)
-	}
-
-	return nil
+	return gen, nil
 }
 
-func (p *Peer) newAgent(iceServers []*stun.URI) (*ice.Agent, error) {
+func (p *Peer) newAgent(iceServers []*stun.URI, localUfrag string) (*ice.Agent, error) {
 	candidateTypes := []ice.CandidateType{
 		ice.CandidateTypeHost,
 		ice.CandidateTypeServerReflexive,
@@ -227,6 +258,7 @@ func (p *Peer) newAgent(iceServers []*stun.URI) (*ice.Agent, error) {
 	keepAliveInterval := peerKeepAliveInterval
 
 	return ice.NewAgent(&ice.AgentConfig{
+		LocalUfrag:          localUfrag,
 		Urls:                iceServers,
 		NetworkTypes:        []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
 		CandidateTypes:      candidateTypes,
@@ -236,37 +268,82 @@ func (p *Peer) newAgent(iceServers []*stun.URI) (*ice.Agent, error) {
 	})
 }
 
-// AddCandidates handles the offer/answer (credentials + candidates) of the remote peer.
+// AddCandidates handles the credentials and candidates of the remote peer: an answer if we are the offerer,
+// an offer if we are the answerer.
 func (p *Peer) AddCandidates(msg *icebreaker.CandidatesMessage) error {
 	if msg.Session == nil || msg.Session.Ufrag == "" || msg.Session.Pwd == "" {
 		return errors.New("candidates message without ICE credentials")
 	}
 
+	role, attempt, ok := parseAttemptUfrag(msg.Session.Ufrag)
+	if !ok {
+		return fmt.Errorf("remote ICE ufrag %q has no attempt number, the remote adapter version is incompatible",
+			msg.Session.Ufrag)
+	}
+
+	if p.offerer {
+		return p.handleAnswer(msg, role, attempt)
+	}
+	return p.handleOffer(msg, role, attempt)
+}
+
+// handleAnswer connects the current attempt with the answer to it. Anything else is ignored: only the
+// offerer starts attempts, so an unexpected answer is never a reason to restart.
+func (p *Peer) handleAnswer(msg *icebreaker.CandidatesMessage, role byte, attempt uint32) error {
+	logger := applog.FromContext(p.ctx)
+	if role != ufragRoleAnswer {
+		logger.Warn("Ignoring ICE offer, the remote player is the answerer", zap.Uint32("remoteAttempt", attempt))
+		return nil
+	}
+
 	p.mu.Lock()
-	if p.agent == nil {
-		// Not ready yet, ConnectOnce will pick it up.
-		p.pendingRemote = msg
-		p.mu.Unlock()
-		return nil
-	}
-
-	if p.dialStarted {
-		if p.usedRemoteUfrag == msg.Session.Ufrag {
-			p.mu.Unlock()
-			return nil // duplicate delivery
-		}
-
-		// The remote started a new attempt (new credentials) while ours is still running:
-		// drop our agent and reconnect with the new offer.
-		applog.FromContext(p.ctx).Info("Remote restarted ICE, restarting our attempt")
-		p.pendingRemote = msg
-		p.closeAgentLocked()
-		p.mu.Unlock()
-		p.onRemoteRestarted(p)
-		return nil
-	}
-
 	defer p.mu.Unlock()
+
+	switch {
+	case p.agent == nil:
+		logger.Info("Ignoring ICE answer, no attempt is running", zap.Uint32("remoteAttempt", attempt))
+		return nil
+	case attempt != p.attempt:
+		logger.Info("Ignoring ICE answer to an earlier attempt",
+			zap.Uint32("remoteAttempt", attempt), zap.Uint32("attempt", p.attempt))
+		return nil
+	case p.dialStarted && p.usedRemoteUfrag == msg.Session.Ufrag:
+		return nil // duplicate delivery
+	case p.dialStarted:
+		logger.Warn("Ignoring second ICE answer to the running attempt", zap.Uint32("attempt", attempt))
+		return nil
+	}
+
+	return p.startConnectLocked(msg)
+}
+
+// handleOffer answers an offer with a new agent, replacing the agent of an earlier offer. The offerer only
+// sends a new offer once its previous attempt failed or stalled, so the earlier agent is of no use anymore.
+func (p *Peer) handleOffer(msg *icebreaker.CandidatesMessage, role byte, attempt uint32) error {
+	logger := applog.FromContext(p.ctx)
+	if role != ufragRoleOffer {
+		logger.Warn("Ignoring ICE answer, the remote player is the offerer", zap.Uint32("remoteAttempt", attempt))
+		return nil
+	}
+	if p.IsDisabled() {
+		return errors.New("peer is disabled")
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return errors.New("peer is closed")
+	}
+	if p.agent != nil && p.usedRemoteUfrag == msg.Session.Ufrag {
+		return nil // duplicate delivery
+	}
+
+	logger.Info("Answering ICE offer", zap.Uint32("attempt", attempt))
+	if _, err := p.startAttemptLocked(p.iceServers, ufragRoleAnswer, attempt); err != nil {
+		return err
+	}
+	// The answerer accepts right away: the offerer starts its checks once our answer has arrived.
 	return p.startConnectLocked(msg)
 }
 
@@ -376,9 +453,9 @@ func (p *Peer) isCurrentAgent(gen uint64) bool {
 	return p.agentGen == gen && p.agent != nil && !p.closed
 }
 
-// endStalledAttempt ends the attempt of agent generation gen if it never started dialing. The agent is
-// closed in the same critical section as the check, so AddCandidates cannot start dialing it in between;
-// candidates arriving afterwards are kept as pendingRemote for the replacement attempt.
+// endStalledAttempt ends the offerer's attempt of agent generation gen if no answer arrived for it. The agent
+// is closed in the same critical section as the check, so AddCandidates cannot start dialing it in between;
+// an answer arriving afterwards belongs to an ended attempt and is ignored.
 func (p *Peer) endStalledAttempt(gen uint64) {
 	p.mu.Lock()
 	stalled := p.agentGen == gen && p.agent != nil && !p.dialStarted
