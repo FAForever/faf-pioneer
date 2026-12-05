@@ -60,3 +60,35 @@ func TestNormalizeLeavesOtherArgumentsAlone(t *testing.T) {
 
 	assert.Equal(t, args, normalizeBoolFlagValues(fs, args))
 }
+
+// A value of a string flag can look like a boolean flag, it must be kept as it is.
+func TestNormalizeKeepsStringFlagValues(t *testing.T) {
+	fs, _, relay, path := newTestFlagSet()
+	args := []string{"--log-path", "--force-turn-relay", "false"}
+
+	require.NoError(t, fs.Parse(normalizeBoolFlagValues(fs, args)))
+
+	assert.Equal(t, "--force-turn-relay", *path)
+	assert.False(t, *relay)
+	assert.Equal(t, []string{"false"}, fs.Args(), "the flag package stops at the value as before")
+}
+
+func TestNormalizeStopsWhereTheFlagPackageStops(t *testing.T) {
+	fs, _, _, _ := newTestFlagSet()
+	for _, args := range [][]string{
+		{"positional", "--force-turn-relay", "true"},
+		{"--", "--force-turn-relay", "true"},
+	} {
+		assert.Equal(t, args, normalizeBoolFlagValues(fs, args))
+	}
+}
+
+// Redacting one access token must not hide the next access token flag.
+func TestRedactAdjacentAccessTokenFlags(t *testing.T) {
+	args := []string{"extra", "--access-token", "--access-token", "secret"}
+
+	redacted := redactAccessToken(args)
+
+	assert.NotContains(t, redacted, "secret")
+	assert.Equal(t, []string{"extra", "--access-token", "<redacted>", "<redacted>"}, redacted)
+}
