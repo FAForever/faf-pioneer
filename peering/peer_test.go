@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +52,7 @@ func newTestPeer(t *testing.T, ctx context.Context, offerer bool, gameConn *net.
 		iceToGameChannel: iceToGame,
 		gameDataProxy:    proxy,
 		onStateChanged:   func(*Peer, ice.ConnectionState) {},
+		attempts:         &atomic.Uint32{},
 	}
 	t.Cleanup(func() { _ = p.Close() })
 	return p
@@ -64,26 +66,20 @@ func listenGame(t *testing.T) *net.UDPConn {
 	return conn
 }
 
-// Two peers connect using plain ICE (host candidates) and the game datagrams of one side arrive at the
-// game of the other side. No WebRTC involved.
-func TestPeersExchangeGameDataOverPlainIce(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-
-	gameA, gameB := listenGame(t), listenGame(t)
-	a := newTestPeer(t, ctx, true, gameA)
-	b := newTestPeer(t, ctx, false, gameB)
-
+// wire delivers the published candidates of each peer to the other one, as ICE-Breaker would.
+func wire(t *testing.T, a, b *Peer) {
+	t.Helper()
 	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool) {
 		go func() { require.NoError(t, b.AddCandidates(&icebreaker.CandidatesMessage{Session: s, Candidates: c})) }()
 	}
 	b.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool) {
 		go func() { require.NoError(t, a.AddCandidates(&icebreaker.CandidatesMessage{Session: s, Candidates: c})) }()
 	}
+}
 
-	require.NoError(t, a.ConnectOnce(nil))
-	require.NoError(t, b.ConnectOnce(nil))
-
+// requireGameDataArrives sends datagrams from the game of a until the game of b receives one.
+func requireGameDataArrives(t *testing.T, a *Peer, gameA, gameB *net.UDPConn) {
+	t.Helper()
 	// The game of A sends to the proxy of A, the game of B must receive it.
 	toProxyA := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(a.GetUdpPort())}
 	buffer := make([]byte, 1500)
@@ -93,25 +89,186 @@ func TestPeersExchangeGameDataOverPlainIce(t *testing.T) {
 		n, _, err := gameB.ReadFromUDP(buffer)
 		return err == nil && string(buffer[:n]) == "hello"
 	}, 30*time.Second, 50*time.Millisecond)
+}
+
+// Two peers connect using plain ICE (host candidates) and the game datagrams of one side arrive at the
+// game of the other side. No WebRTC involved. Only the offerer starts the attempt, the answerer answers.
+func TestPeersExchangeGameDataOverPlainIce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	gameA, gameB := listenGame(t), listenGame(t)
+	a := newTestPeer(t, ctx, true, gameA)
+	b := newTestPeer(t, ctx, false, gameB)
+	wire(t, a, b)
+
+	require.NoError(t, a.ConnectOnce(nil))
+	requireGameDataArrives(t, a, gameA, gameB)
 
 	require.True(t, a.IsActive())
 	_, _, ok := a.SelectedPair()
 	require.True(t, ok)
 }
 
-func TestAddCandidatesBeforeConnectOnceIsKept(t *testing.T) {
+// Outdated credentials on both sides used to start a ping-pong of restarts. Now the answerer answers the
+// outdated offer, the offerer ignores that answer, and the real offer still connects.
+func TestOutdatedCredentialsDoNotPreventConnecting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	gameA, gameB := listenGame(t), listenGame(t)
+	a := newTestPeer(t, ctx, true, gameA)
+	b := newTestPeer(t, ctx, false, gameB)
+
+	offers := atomic.Int32{}
+	wire(t, a, b)
+	publishOffer := a.onCandidatesGathered
+	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, current func() bool) {
+		offers.Add(1)
+		publishOffer(s, c, current)
+	}
+
+	// An offer of an attempt that no longer exists, e.g. delivered late from before a reconnect.
+	staleOffer, err := newAttemptUfrag(ufragRoleOffer, 99)
+	require.NoError(t, err)
+	require.NoError(t, b.AddCandidates(&icebreaker.CandidatesMessage{
+		Session: &icebreaker.IceSession{Ufrag: staleOffer, Pwd: "stalepasswordstalepassword"},
+	}))
+	// An answer to an attempt the offerer never made.
+	staleAnswer, err := newAttemptUfrag(ufragRoleAnswer, 42)
+	require.NoError(t, err)
+	require.NoError(t, a.AddCandidates(&icebreaker.CandidatesMessage{
+		Session: &icebreaker.IceSession{Ufrag: staleAnswer, Pwd: "stalepasswordstalepassword"},
+	}))
+
+	require.NoError(t, a.ConnectOnce(nil))
+	requireGameDataArrives(t, a, gameA, gameB)
+	require.EqualValues(t, 1, offers.Load(), "the offerer must not restart because of outdated credentials")
+}
+
+func TestAddCandidatesRejectsInvalidCredentials(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	p := newTestPeer(t, ctx, false, listenGame(t))
-	msg := &icebreaker.CandidatesMessage{Session: &icebreaker.IceSession{Ufrag: "u", Pwd: "p"}}
-	require.NoError(t, p.AddCandidates(msg))
-	require.Same(t, msg, p.pendingRemote)
-
 	require.Error(t, p.AddCandidates(&icebreaker.CandidatesMessage{}), "missing credentials must be rejected")
 	require.Error(t, p.AddCandidates(&icebreaker.CandidatesMessage{
-		Session: &icebreaker.IceSession{Ufrag: "new"},
+		Session: &icebreaker.IceSession{Ufrag: "o1xabc"},
 	}), "empty password must be rejected")
+	require.Error(t, p.AddCandidates(&icebreaker.CandidatesMessage{
+		Session: &icebreaker.IceSession{Ufrag: "pionRandomUfrag1", Pwd: "p"},
+	}), "a ufrag without attempt number comes from an incompatible version")
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Nil(t, p.agent)
+}
+
+func TestAnswererNeverStartsAnAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, false, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {
+		t.Error("the answerer must not publish candidates without an offer")
+	}
+	require.Error(t, p.ConnectOnce(nil))
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Nil(t, p.agent)
+}
+
+// The answerer answers each new offer with a new agent and echoes its attempt number.
+func TestAnswererAnswersEachNewOffer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, false, listenGame(t))
+	answers := make(chan string, 4)
+	p.onCandidatesGathered = func(s *icebreaker.IceSession, _ []string, _ func() bool) { answers <- s.Ufrag }
+
+	offer := func(attempt uint32) *icebreaker.CandidatesMessage {
+		ufrag, err := newAttemptUfrag(ufragRoleOffer, attempt)
+		require.NoError(t, err)
+		return &icebreaker.CandidatesMessage{Session: &icebreaker.IceSession{Ufrag: ufrag, Pwd: "offerpasswordofferpassword"}}
+	}
+	requireAnswer := func(attempt uint32) {
+		select {
+		case ufrag := <-answers:
+			role, answered, ok := parseAttemptUfrag(ufrag)
+			require.True(t, ok)
+			require.Equal(t, ufragRoleAnswer, role)
+			require.Equal(t, attempt, answered)
+		case <-time.After(10 * time.Second):
+			t.Fatal("no answer published")
+		}
+	}
+
+	first := offer(1)
+	require.NoError(t, p.AddCandidates(first))
+	requireAnswer(1)
+	p.mu.Lock()
+	firstGen := p.agentGen
+	p.mu.Unlock()
+
+	require.NoError(t, p.AddCandidates(first), "a duplicate offer is ignored")
+	require.True(t, p.isCurrentAgent(firstGen))
+
+	require.NoError(t, p.AddCandidates(offer(2)))
+	requireAnswer(2)
+	require.False(t, p.isCurrentAgent(firstGen), "a new offer replaces the agent of the earlier one")
+}
+
+// The offerer connects only with the answer to its current attempt and never restarts on its own because of
+// other credentials.
+func TestOffererUsesOnlyTheAnswerToItsCurrentAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	require.NoError(t, p.ConnectOnce(nil))
+	require.NoError(t, p.ConnectOnce(nil))
+
+	p.mu.Lock()
+	attempt, gen := p.attempt, p.agentGen
+	p.mu.Unlock()
+	require.EqualValues(t, 2, attempt)
+
+	message := func(role byte, attempt uint32) *icebreaker.CandidatesMessage {
+		ufrag, err := newAttemptUfrag(role, attempt)
+		require.NoError(t, err)
+		return &icebreaker.CandidatesMessage{Session: &icebreaker.IceSession{Ufrag: ufrag, Pwd: "answerpasswordanswerpassword"}}
+	}
+	dialStarted := func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.dialStarted
+	}
+
+	require.NoError(t, p.AddCandidates(message(ufragRoleAnswer, 1)), "answer to the previous attempt")
+	require.False(t, dialStarted())
+	require.NoError(t, p.AddCandidates(message(ufragRoleOffer, 2)), "an offer from the answering side")
+	require.False(t, dialStarted())
+
+	require.NoError(t, p.AddCandidates(message(ufragRoleAnswer, 2)))
+	require.True(t, dialStarted())
+
+	require.NoError(t, p.AddCandidates(message(ufragRoleAnswer, 2)), "a second answer to the same attempt")
+	require.True(t, p.isCurrentAgent(gen), "other credentials never restart the offerer's attempt")
+}
+
+func TestAnswererDoesNotReconnectOnItsOwn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, false, listenGame(t))
+	m := &PeerManager{ctx: ctx, peers: map[uint]*Peer{p.PeerId(): p}, reconnectionRequests: make(chan uint, 1)}
+
+	m.onPeerStateChanged(p, ice.ConnectionStateFailed)
+	m.scheduleReconnection(p.PeerId())
+	require.Empty(t, m.reconnectionRequests)
 }
 
 func TestParseIceServers(t *testing.T) {
@@ -169,9 +326,9 @@ func TestStalledAttemptWithoutRemoteCandidatesEnds(t *testing.T) {
 	require.False(t, p.IsConnecting(), "a stalled attempt must not block the next reconnection")
 }
 
-// Candidates that arrive right after the stall timer fired must not dial the closed agent, but be kept for
-// the replacement attempt.
-func TestCandidatesAfterStalledAttemptAreKeptForTheNextAttempt(t *testing.T) {
+// An answer that arrives right after the stall timer fired belongs to the ended attempt: it must not dial the
+// closed agent. The next offer gets its own answer.
+func TestAnswerAfterStalledAttemptIsIgnored(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -180,18 +337,20 @@ func TestCandidatesAfterStalledAttemptAreKeptForTheNextAttempt(t *testing.T) {
 	require.NoError(t, p.ConnectOnce(nil))
 
 	p.mu.Lock()
-	gen := p.agentGen
+	gen, attempt := p.agentGen, p.attempt
 	p.mu.Unlock()
 	p.endStalledAttempt(gen)
 
-	msg := &icebreaker.CandidatesMessage{Session: &icebreaker.IceSession{Ufrag: "u", Pwd: "p"}}
-	require.NoError(t, p.AddCandidates(msg))
+	ufrag, err := newAttemptUfrag(ufragRoleAnswer, attempt)
+	require.NoError(t, err)
+	require.NoError(t, p.AddCandidates(&icebreaker.CandidatesMessage{
+		Session: &icebreaker.IceSession{Ufrag: ufrag, Pwd: "answerpasswordanswerpassword"},
+	}))
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	require.Nil(t, p.agent, "the stalled agent must be closed")
 	require.False(t, p.dialStarted)
-	require.Same(t, msg, p.pendingRemote)
 }
 
 func TestOutdatedAgentIsNotCurrent(t *testing.T) {

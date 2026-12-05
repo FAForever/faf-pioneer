@@ -14,6 +14,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,7 +57,10 @@ type PeerManager struct {
 	sendEvent func(icebreaker.EventMessage) error
 	// candidateSendLocks holds one *sync.Mutex per remote player id. It outlives the Peer, so sends stay
 	// ordered when a peer is removed and created again, and the closing event can wait for them.
-	candidateSendLocks   sync.Map
+	candidateSendLocks sync.Map
+	// attemptCounters holds one *atomic.Uint32 per remote player id, numbering our ICE offers to that player.
+	// Like the send locks it outlives the Peer, so attempt numbers never repeat within one game.
+	attemptCounters      sync.Map
 	icebreakerEvents     <-chan icebreaker.EventMessage
 	turnServer           []*stun.URI
 	gameUdpPort          uint
@@ -176,15 +180,13 @@ func (p *PeerManager) handleReconnection(playerId uint) {
 	applog.Info("Peer connected successfully", zap.Uint("peer", playerId))
 }
 
-func (p *PeerManager) scheduleReconnectionForPeer(peer *Peer) {
-	p.scheduleReconnection(peer.PeerId())
-}
-
+// scheduleReconnection queues a new ICE attempt. Only the offerer starts attempts: the answerer answers the
+// offerer's next offer instead.
 func (p *PeerManager) scheduleReconnection(playerId uint) {
 	p.peersMu.Lock()
 	peer, ok := p.peers[playerId]
 	p.peersMu.Unlock()
-	if !ok || peer.IsDisabled() {
+	if !ok || peer.IsDisabled() || !peer.IsOfferer() {
 		return
 	}
 
@@ -317,10 +319,10 @@ func (p *PeerManager) addPeerIfMissing(playerId uint) *Peer {
 	p.peers[playerId] = newPeer
 	p.peersMu.Unlock()
 
-	// Initiate connection in async manner instantly.
-	go func() {
-		p.reconnectPeer(playerId)
-	}()
+	// The offerer sends its offer right away, the answerer waits for it.
+	if isOfferer {
+		go p.reconnectPeer(playerId)
+	}
 
 	applog.Debug("Peer successfully created", zap.Uint("playerId", playerId))
 	return newPeer
@@ -350,6 +352,10 @@ func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) 
 
 	switch state {
 	case ice.ConnectionStateFailed, ice.ConnectionStateClosed:
+		if !peer.IsOfferer() {
+			applog.FromContext(peer.ctx).Info("Peer connection failed or closed, waiting for the next offer")
+			return
+		}
 		applog.FromContext(peer.ctx).Info(
 			"Peer connection failed or closed, scheduling immediate reconnection")
 
@@ -422,6 +428,11 @@ func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidates
 			go p.retrySendCandidates(remotePeer, send, 5)
 		}
 	}
+}
+
+func (p *PeerManager) attemptCounter(remotePeer uint) *atomic.Uint32 {
+	counter, _ := p.attemptCounters.LoadOrStore(remotePeer, &atomic.Uint32{})
+	return counter.(*atomic.Uint32)
 }
 
 func (p *PeerManager) candidateSendLock(remotePeer uint) *sync.Mutex {

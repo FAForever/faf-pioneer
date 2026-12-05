@@ -15,8 +15,13 @@ To understand the problem we are trying to solve, please check our [network arch
 
 Each remote player gets one `ice.Agent` (pion/ice). The agents gather host, server-reflexive (STUN) and relay (TURN)
 candidates and exchange `{ufrag, pwd}` plus the candidate list through the faf-icebreaker (`candidates` event). The
-controlling agent (smaller user id) dials, the other one accepts. The selected candidate pair is a plain datagram
-connection: game UDP packets are written to it as they are, without SDP, DTLS, SCTP or data channels.
+selected candidate pair is a plain datagram connection: game UDP packets are written to it as they are, without SDP,
+DTLS, SCTP or data channels.
+
+The roles are strict, as in the Java ICE adapter: the player with the smaller user id is the offerer. It starts every
+attempt, sends an offer and dials (controlling agent). The answerer creates its agent only when an offer arrives, answers
+it and accepts; it never starts an attempt itself. Every ufrag carries its role and attempt number (`o12x…` is the offer
+of attempt 12, `a12x…` the answer to it), so the offerer ignores answers to earlier attempts instead of dialing them.
 
 Note: without DTLS the game datagrams are neither encrypted nor authenticated beyond the ICE address checks
 (same as the Java/Kotlin ICE adapters).
