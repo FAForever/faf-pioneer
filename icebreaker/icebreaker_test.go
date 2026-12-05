@@ -326,3 +326,32 @@ func TestCandidatesMessageWireFormat(t *testing.T) {
 		t.Fatalf("unexpected message: %+v", c)
 	}
 }
+
+// A candidate send holds the per-player send lock and the shutdown waits for it, so a request that never gets
+// an answer must not block forever.
+func TestSendEventHasBoundedWait(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release) // the server does not notice the cancelled requests, it never reads their bodies
+
+	for _, sessionToken := range []string{"session-token", ""} {
+		client := NewClient(context.Background(), server.URL, 1, "access-token")
+		client.sessionToken = sessionToken // empty: the session token request hangs as well
+		client.eventRequestTimeout = 50 * time.Millisecond
+
+		startedAt := time.Now()
+		err := client.SendEvent(PeerClosingMessage{BaseEvent: BaseEvent{EventType: EventKindPeerClosing, GameID: 1, SenderID: 1}})
+		if err == nil {
+			t.Fatal("a request without an answer must fail")
+		}
+		if elapsed := time.Since(startedAt); elapsed > 500*time.Millisecond {
+			t.Fatalf("sending an event exceeded its bounded wait: %v", elapsed)
+		}
+	}
+}
