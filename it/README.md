@@ -4,10 +4,13 @@ Real adapters (built from this checkout) against the real faf-icebreaker, with a
 the lobby server, and a mock game per player. Findings go to `FINDINGS-integration-tests.md` in the repository root.
 
 ```
-go test -tags integration -v ./it/                       # everything except the known-issue reproductions
-go test -tags integration -v -run TestLateJoiner ./it/   # one test
-PIONEER_IT_KNOWN_ISSUES=1 go test -tags integration -v ./it/   # include the reproductions of open findings
+go test -tags integration -count=1 -v ./it/              # everything except the known-issue reproductions
+go test -tags integration -count=1 -v -run TestLateJoiner ./it/   # one test
+PIONEER_IT_KNOWN_ISSUES=1 go test -tags integration -count=1 -v ./it/   # include the reproductions of open findings
 ```
+
+`-count=1` matters: Go caches passing test results, and a cached run skips `TestMain`, which builds the adapter
+from the current sources and starts the stack.
 
 Needs Go and Docker or Podman with a compose provider. The first run starts `compose.yaml` (MariaDB, RabbitMQ,
 faf-icebreaker in its dev profile, eturnal) and takes ~30 s longer.

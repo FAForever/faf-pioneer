@@ -24,11 +24,14 @@ import (
 // only) cannot connect; with 30 s it held the link for 20 s after the network was back (FINDINGS F8).
 var connectTimeout = 10 * time.Second
 
-// answerTimeout is how long the offerer waits for the answer to its offer before it offers again (a variable for
-// tests). A lost offer or answer used to cost the whole connectTimeout (FINDINGS F1). It must cover the
-// signalling round trip plus the answerer's gathering: links still came up at 4 s signalling latency each way
-// (~10 s from the subscription), so 12 s leaves room for that.
+// answerTimeout is how long the offerer waits for the answer once its offer is sent, before it offers again (a
+// variable for tests). A lost offer or answer used to cost the whole connectTimeout (FINDINGS F1). It covers the
+// signalling round trip plus the answerer's gathering (at most gatherDeadline): at 4 s signalling latency each way
+// that is 4 + 3 + 4 = 11 s. The offerer's own gathering comes before the timer starts.
 var answerTimeout = 12 * time.Second
+
+// unpublishedAttemptTimeout ends an offerer's attempt whose offer was never published at all (a variable for tests).
+var unpublishedAttemptTimeout = 2 * answerTimeout
 
 const (
 	// gameReadBufferSize must fit any datagram the game sends.
@@ -192,8 +195,9 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 
 	// If the answer never reaches us (lost in signalling, signalling down on either side, or the remote cannot
 	// gather) no connect attempt would start and nothing would ever replace this agent. End the attempt then, so
-	// that a reconnection gets scheduled.
-	time.AfterFunc(answerTimeout, func() { p.endStalledAttempt(gen) })
+	// that a reconnection gets scheduled: answerTimeout after the offer is sent (see startAttemptLocked), and
+	// here in case it never is.
+	time.AfterFunc(unpublishedAttemptTimeout, func() { p.endStalledAttempt(gen) })
 	return nil
 }
 
@@ -244,6 +248,10 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 		}
 		p.onCandidatesGathered(&icebreaker.IceSession{Ufrag: ufrag, Pwd: pwd}, candidates,
 			func() bool { return p.isCurrentAgent(gen) })
+		if role == ufragRoleOffer {
+			// The offer is out (or its send failed, which ends the attempt anyway): wait for the answer.
+			time.AfterFunc(answerTimeout, func() { p.endStalledAttempt(gen) })
+		}
 	}
 
 	if err := agent.OnCandidate(func(c ice.Candidate) {
@@ -552,7 +560,10 @@ func drainQueue(queue chan []byte) int {
 	dropped := 0
 	for {
 		select {
-		case <-queue:
+		case _, ok := <-queue:
+			if !ok {
+				return dropped // closed by Peer.Close meanwhile
+			}
 			dropped++
 		default:
 			return dropped

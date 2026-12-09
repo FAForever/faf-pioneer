@@ -4,6 +4,7 @@ package it
 
 import (
 	"encoding/binary"
+	"errors"
 	"faf-pioneer/gpgnet"
 	"fmt"
 	"io"
@@ -95,6 +96,8 @@ type PeerTraffic struct {
 	LatencyMax    time.Duration
 	TotalReceived int64
 	LastArrival   time.Time
+	FirstSeq      uint64 // lowest and highest sequence number received within the window
+	HighestSeq    uint64
 }
 
 func (s PeerTraffic) String() string {
@@ -227,9 +230,15 @@ func (g *MockGame) bind(port int) error {
 	}
 	_ = udp.SetReadBuffer(4 << 20)
 	g.mu.Lock()
+	if g.closed.Load() {
+		// Close ran meanwhile and will not see this socket: do not start workers it would never stop.
+		g.mu.Unlock()
+		_ = udp.Close()
+		return errGameClosed
+	}
 	g.udp = udp
-	g.mu.Unlock()
 	g.wg.Add(2)
+	g.mu.Unlock()
 	go g.receive()
 	go g.send()
 	return nil
@@ -386,6 +395,8 @@ func (g *MockGame) Traffic(peer uint) PeerTraffic {
 		LatencyMax:    w.LatencyMax,
 		TotalReceived: p.totalReceived,
 		LastArrival:   p.lastArrival,
+		FirstSeq:      w.FirstSeq,
+		HighestSeq:    w.HighestSeq,
 		Sources:       map[string]int64{},
 	}
 	if p.addr != nil {
@@ -401,6 +412,18 @@ func (g *MockGame) Traffic(peer uint) PeerTraffic {
 	}
 	return s
 }
+
+// SentTo returns the sequence number of the last datagram sent to peer.
+func (g *MockGame) SentTo(peer uint) uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p := g.peers[peer]; p != nil {
+		return p.sendSeq
+	}
+	return 0
+}
+
+var errGameClosed = errors.New("game closed")
 
 // ResetWindow starts a new measuring window for every peer.
 func (g *MockGame) ResetWindow() {

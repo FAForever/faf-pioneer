@@ -57,8 +57,15 @@ func (lp *labPair) pairs() string {
 	return fmt.Sprintf("%s (1->2), %s (2->1)", lp.pair(lp.a, lp.b.UID), lp.pair(lp.b, lp.a.UID))
 }
 
-func (lp *labPair) relayed() bool {
-	return strings.Contains(lp.pair(lp.a, lp.b.UID), "relay") || strings.Contains(lp.pair(lp.b, lp.a.UID), "relay")
+// notDirect reports whether either side's selected pair is relayed or unknown (no selected-pair record): a test
+// that claims a direct path must not pass on a missing record.
+func (lp *labPair) notDirect() bool {
+	for _, pair := range []string{lp.pair(lp.a, lp.b.UID), lp.pair(lp.b, lp.a.UID)} {
+		if pair == "none" || strings.Contains(pair, "relay") {
+			return true
+		}
+	}
+	return false
 }
 
 // result writes a line of measured numbers to the timeline, marked so the run's numbers can be collected with

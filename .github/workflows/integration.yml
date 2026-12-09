@@ -41,7 +41,12 @@ jobs:
         timeout-minutes: 35
         env:
           PIONEER_IT_KNOWN_ISSUES: ${{ inputs.known_issues && '1' || '' }}
-        run: go test -tags integration -v -timeout 30m ./it/ 2>&1 | tee it-output.log
+        # bash -o pipefail (GitHub's default shell does not set it): a failing go test must fail the step,
+        # although tee succeeds.
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags integration -count=1 -v -timeout 30m ./it/ 2>&1 | tee it-output.log
 
       - name: List failed runs
         if: always()
@@ -65,6 +70,8 @@ jobs:
             it-output.log
           retention-days: 14
           if-no-files-found: ignore
+          # it/.runs is a hidden directory, which upload-artifact leaves out by default.
+          include-hidden-files: true
 
       - name: Stop the stack
         if: always()

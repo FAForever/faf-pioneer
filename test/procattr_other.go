@@ -4,7 +4,9 @@ package test
 
 import "syscall"
 
-// newProcessGroupAttr starts a child in its own process group, so a Ctrl+C in the terminal does not reach it directly.
+// newProcessGroupAttr keeps a child in the terminal's process group on Unix, so a Ctrl+C reaches it as well and
+// nothing outlives a cancelled scenario (the scenario's waits do not watch for cancellation). The Windows build
+// starts a new process group instead, as before.
 func newProcessGroupAttr() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setpgid: true}
+	return nil
 }

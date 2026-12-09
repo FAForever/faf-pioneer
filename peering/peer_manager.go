@@ -325,6 +325,8 @@ func (p *PeerManager) GetPeerById(playerId uint) (*Peer, bool) {
 }
 
 func (p *PeerManager) GetAllPeerIds() []uint {
+	p.peersMu.Lock()
+	defer p.peersMu.Unlock()
 	ids := make([]uint, 0, len(p.peers))
 	for id := range p.peers {
 		ids = append(ids, id)
@@ -333,10 +335,14 @@ func (p *PeerManager) GetAllPeerIds() []uint {
 }
 
 func (p *PeerManager) removePeer(playerId uint) {
+	// Called from the GPGNet and the icebreaker event goroutines; closing happens outside the lock, as the
+	// peer's callbacks may take it.
+	p.peersMu.Lock()
 	peer := p.peers[playerId]
+	delete(p.peers, playerId)
+	p.peersMu.Unlock()
 	if peer != nil {
 		_ = peer.Close()
-		delete(p.peers, playerId)
 		applog.Info("Peer removed",
 			applog.Lifecycle(applog.LifecyclePeerRemoved),
 			zap.Uint("remotePlayerId", playerId),

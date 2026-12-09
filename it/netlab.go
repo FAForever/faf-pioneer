@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 	"testing"
 	"time"
 )
@@ -481,6 +483,10 @@ func (s *Site) ChangeLocalAddress() string {
 	if len(s.nats) == 0 {
 		s.lab.t.Fatalf("%s is public; use ChangePublicAddress", s)
 	}
+	if s.nats[len(s.nats)-1] == FullCone {
+		// Its DNAT rule would still send inbound flows to the old address.
+		s.lab.t.Fatalf("%s: changing the LAN address behind a full cone is not supported", s)
+	}
 	s.mu.Lock()
 	current := s.localAddress
 	next := s.lanPrefix + ".101"
@@ -627,23 +633,47 @@ func (u *Uplink) RestoreDirection(d Direction) {
 	if u.cuts[d] == 0 {
 		return
 	}
-	u.cuts[d]--
-	if u.cuts[d] == 0 {
-		u.applyQdisc(d, u.impairments[d].netem())
+	if u.cuts[d] == 1 {
+		// Count the cut as ended only once the loss qdisc is gone, so a failed restore is reported and can be
+		// retried instead of a test measuring from a restore that never happened.
+		if err := u.applyQdiscErr(d, u.impairments[d].netem()); err != nil {
+			u.lab.t.Errorf("restoring %s direction %d: %v", u.namespace, d, err)
+			return
+		}
 	}
+	u.cuts[d]--
 }
 
 // applyQdisc: upload leaves through the site's end of the link, download through the bridge's end.
 func (u *Uplink) applyQdisc(d Direction, netem []string) {
+	u.lab.t.Helper()
+	if err := u.applyQdiscErr(d, netem); err != nil {
+		u.lab.t.Fatal(err)
+	}
+}
+
+// applyQdiscErr sets the link's qdisc for d; netem of length 1 means none. A qdisc that is already absent counts
+// as removed.
+func (u *Uplink) applyQdiscErr(d Direction, netem []string) error {
 	ns, dev := u.namespace, u.device
 	if d == Download {
 		ns, dev = labInternet, u.bridgePort
 	}
-	if len(netem) == 1 {
-		_ = u.lab.in(ns, "tc", "qdisc", "del", "dev", dev, "root")
-		return
+	if len(netem) > 1 {
+		return u.lab.in(ns, append([]string{"tc", "qdisc", "replace", "dev", dev, "root"}, netem...)...)
 	}
-	u.lab.must(ns, append([]string{"tc", "qdisc", "replace", "dev", dev, "root"}, netem...)...)
+	delErr := u.lab.in(ns, "tc", "qdisc", "del", "dev", dev, "root")
+	if delErr == nil {
+		return nil
+	}
+	out, err := u.lab.execute("ip", "netns", "exec", ns, "tc", "qdisc", "show", "dev", dev, "root")
+	if err != nil {
+		return fmt.Errorf("removing the qdisc of %s failed (%v) and it cannot be checked: %w", dev, delErr, err)
+	}
+	if strings.Contains(out, "netem") {
+		return fmt.Errorf("removing the qdisc of %s failed: %w", dev, delErr)
+	}
+	return nil
 }
 
 // inNetns runs f on an OS thread that has entered the network namespace ns, so the sockets f opens belong to it
@@ -690,10 +720,8 @@ func inNetns[T any](ns string, f func() (T, error)) (T, error) {
 }
 
 func setns(ns *os.File) error {
-	if _, _, errno := syscall.RawSyscall(syscall.SYS_SETNS, ns.Fd(), syscall.CLONE_NEWNET, 0); errno != 0 {
-		return errno
-	}
-	return nil
+	// unix.Setns, not syscall: the syscall package defines SYS_SETNS on some architectures only (not amd64).
+	return unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET)
 }
 
 // createNamespace makes a namespace with loopback up, no IPv6, and a resolver that fails at once.
