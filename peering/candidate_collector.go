@@ -13,7 +13,9 @@ import (
 // gatherDeadline is how long we wait for gathering to complete before publishing the candidates found so
 // far. Reachable STUN/TURN servers answer within a few hundred milliseconds, but an unreachable TURN server
 // over TCP/TLS blocks gathering until the operating system gives up the connect (21s on Windows).
-const gatherDeadline = 5 * time.Second
+// Offerer and answerer each wait for it one after the other, so an unreachable server costs twice the deadline
+// per connection (FINDINGS F10). 3 s still covers a TURN allocation (two round trips) at 600 ms RTT.
+const gatherDeadline = 3 * time.Second
 
 // candidateCollector collects the local candidates of one gathering run and decides when they get
 // published: when gathering completes or when the deadline passes, whichever comes first, but only once.

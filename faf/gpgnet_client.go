@@ -48,7 +48,8 @@ func (s *GpgNetClient) Connect(toFafClientChannel chan gpgnet.Message, fromFafCl
 	)
 
 	applog.FromContext(s.ctx).Info(
-		fmt.Sprintf("GPG-Net client connected to parent GpgNetServer (FAF-Client)"),
+		"GPG-Net client connected to parent GpgNetServer (FAF-Client)",
+		applog.Lifecycle(applog.LifecycleClientConnected),
 	)
 
 	// Channel `fromFafClientChannel` is being redirected to `gpgNetToGame`

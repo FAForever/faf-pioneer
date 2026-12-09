@@ -1,0 +1,24 @@
+# eturnal for the integration tests (compose.yaml). Everything runs on one machine, so the relayed addresses are
+# 127.0.0.1 and the clients come from the container network: eturnal's default blacklist (loopback and private
+# ranges, to protect a real server's network) would forbid every permission.
+eturnal:
+  secret: "banana"
+  listen:
+    - ip: "::"
+      port: 3478
+      transport: udp
+    - ip: "::"
+      port: 3478
+      transport: tcp
+  relay_ipv4_addr: "127.0.0.1"
+  relay_min_port: 50000
+  relay_max_port: 50499
+  whitelist_peers:
+    - "127.0.0.0/8"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+  log_dir: stdout
+  log_level: notice
+  modules:
+    mod_log_stun: {}
