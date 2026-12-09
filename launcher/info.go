@@ -3,6 +3,7 @@ package launcher
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -20,10 +21,16 @@ type Info struct {
 	ConsentLogSharing bool
 	LogLevel          int
 	LogPath           string
+	// HostCandidateNetworks limits host candidates to addresses within these networks (--host-candidate-networks).
+	// Empty means every address of every interface, as before. Meant for tests that run all players on one
+	// machine: restricted to 127.0.0.0/8, every link runs over loopback, which also enables loopback candidates.
+	HostCandidateNetworks []*net.IPNet `json:",omitempty"`
 	// IgnoredArgs are the arguments the flag parser did not process. Go stops parsing at the first
 	// argument that is not a flag, e.g. the "true" in "--force-turn-relay true", and silently ignores
 	// every flag after it. The access token is redacted.
 	IgnoredArgs []string `json:"-"`
+
+	networksErr error
 }
 
 func NewInfoFromFlags() *Info {
@@ -53,8 +60,16 @@ func NewInfoFromFlags() *Info {
 		"",
 		"Directory to the logs, otherwise will use working directory and add 'logs' to that path")
 
+	hostCandidateNetworks := flag.String(
+		"host-candidate-networks",
+		"",
+		"Comma-separated networks (CIDR) to gather host candidates from, e.g. 127.0.0.0/8 to keep every link "+
+			"on loopback in tests. Empty (default): every address of every interface")
+
 	// The FAF client passes boolean flags as "--flag true", which flag.Parse would stop at.
 	_ = flag.CommandLine.Parse(normalizeBoolFlagValues(flag.CommandLine, os.Args[1:]))
+
+	networks, networksErr := parseNetworks(*hostCandidateNetworks)
 
 	return &Info{
 		UserId:            *userId,
@@ -69,7 +84,38 @@ func NewInfoFromFlags() *Info {
 		LogLevel:          *logLevel,
 		LogPath:           *logPath,
 		IgnoredArgs:       redactAccessToken(flag.Args()),
+
+		HostCandidateNetworks: networks,
+		networksErr:           networksErr,
 	}
+}
+
+// parseNetworks parses a comma-separated list of CIDRs; a plain IP counts as a single address.
+func parseNetworks(list string) ([]*net.IPNet, error) {
+	var networks []*net.IPNet
+	for _, part := range strings.Split(list, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if !strings.Contains(part, "/") {
+			ip := net.ParseIP(part)
+			if ip == nil {
+				return nil, fmt.Errorf("--host-candidate-networks: %q is neither an IP nor a CIDR", part)
+			}
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			part = fmt.Sprintf("%s/%d", part, bits)
+		}
+		_, network, err := net.ParseCIDR(part)
+		if err != nil {
+			return nil, fmt.Errorf("--host-candidate-networks: %w", err)
+		}
+		networks = append(networks, network)
+	}
+	return networks, nil
 }
 
 // normalizeBoolFlagValues rewrites "--flag true" and "--flag false" into "--flag=true" and "--flag=false"
@@ -149,6 +195,10 @@ func (c *Info) Validate() error {
 
 	if c.GpgNetPort == 0 {
 		return fmt.Errorf("--gpgnet-port is required and cannot be empty")
+	}
+
+	if c.networksErr != nil {
+		return c.networksErr
 	}
 
 	return nil

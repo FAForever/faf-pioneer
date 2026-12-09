@@ -498,3 +498,33 @@ func TestTimedOutAttemptClosesItsAgent(t *testing.T) {
 	defer p.mu.Unlock()
 	require.Nil(t, p.agent, "the timed-out agent must be closed")
 }
+
+// The offerer waits for an answer until the remote's candidates arrive; that is when a lost offer can be repeated.
+func TestAwaitingAnswerUntilTheAnswerArrives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	offerer := newTestPeer(t, ctx, true, listenGame(t))
+	offerer.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	require.False(t, offerer.AwaitingAnswer(), "no attempt yet")
+	require.NoError(t, offerer.ConnectOnce(nil))
+	require.True(t, offerer.AwaitingAnswer())
+
+	offerer.mu.Lock()
+	gen := offerer.agentGen
+	offerer.mu.Unlock()
+	offerer.endStalledAttempt(gen)
+	require.False(t, offerer.AwaitingAnswer(), "an ended attempt waits for nothing")
+
+	answerer := newTestPeer(t, ctx, false, listenGame(t))
+	require.False(t, answerer.AwaitingAnswer(), "the answerer never waits for an answer")
+}
+
+// Packets queued while there was no connection are dropped when a connection starts.
+func TestDrainQueue(t *testing.T) {
+	queue := make(chan []byte, 4)
+	queue <- []byte{1}
+	queue <- []byte{2}
+	require.Equal(t, 2, drainQueue(queue))
+	require.Equal(t, 0, drainQueue(queue))
+}

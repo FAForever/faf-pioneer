@@ -1,0 +1,84 @@
+# The signalling stack the integration tests run against: the real faf-icebreaker (dev profile) with its database
+# and message broker, and eturnal as STUN/TURN server. Started by the tests (it/stack.go) unless PIONEER_IT_API_ROOT
+# points at a running icebreaker. Project name and ports are fixed, so only one stack runs per machine.
+name: pioneer-it
+
+services:
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: banana
+      MARIADB_DATABASE: faf-icebreaker
+      MARIADB_USER: faf-icebreaker
+      MARIADB_PASSWORD: banana
+    tmpfs:
+      - /var/lib/mysql:mode=1777
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    environment:
+      RABBITMQ_DEFAULT_VHOST: /faf-core
+      RABBITMQ_DEFAULT_USER: faf-icebreaker
+      RABBITMQ_DEFAULT_PASS: banana
+    # Throwaway state. An anonymous volume is not writable for the rabbitmq user under rootless Podman.
+    tmpfs:
+      - /var/lib/rabbitmq:mode=1777
+    healthcheck:
+      # As the rabbitmq user: run as root, the first check can create the Erlang cookie before the broker does,
+      # owned by root, and the broker then fails to read it.
+      test: ["CMD", "gosu", "rabbitmq", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 30
+
+  faf-icebreaker:
+    image: faforever/faf-icebreaker:${PIONEER_IT_ICEBREAKER_VERSION:-1.2.7}
+    ports:
+      - "127.0.0.1:${PIONEER_IT_ICEBREAKER_PORT:-18080}:8080"
+    environment:
+      QUARKUS_PROFILE: dev
+      DB_URL: jdbc:mariadb://mariadb:3306/faf-icebreaker?ssl=false
+      RABBITMQ_HOST: rabbitmq
+      # Nothing listens there: the adapters run without --consent-log-sharing.
+      LOKI_BASE_URL: http://127.0.0.1:3100
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/q/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # STUN and TURN. The adapters run on the host and reach it through the published ports; the relayed addresses it
+  # hands out are 127.0.0.1 plus a port of the published relay range, so they are reachable from the host as well.
+  eturnal:
+    image: ghcr.io/processone/eturnal:1.12.1
+    ports:
+      - "127.0.0.1:3478:3478"
+      - "127.0.0.1:3478:3478/udp"
+      - "127.0.0.1:50000-50499:50000-50499/udp"
+    volumes:
+      - ./eturnal.yml:/opt/eturnal/etc/eturnal.yml:ro
+
+  # Registers eturnal with the icebreaker (idempotent).
+  turn-server-entry:
+    image: mariadb:11
+    entrypoint:
+      - sh
+      - -c
+      - >
+        mariadb -h mariadb -uroot -pbanana -D faf-icebreaker -e
+        "INSERT IGNORE INTO turn_servers
+        (id, region, host, stun_port, turn_udp_port, turn_tcp_port, turns_tcp_port, preshared_key, contact_email, active)
+        VALUES (1, 'localhost', '127.0.0.1', 3478, 3478, 3478, null, 'banana', 'it@localhost', 1);"
+    depends_on:
+      faf-icebreaker:
+        condition: service_healthy

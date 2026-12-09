@@ -313,7 +313,8 @@ func getEncoderConfig() zapcore.EncoderConfig {
 	encoderConfig.EncodeDuration = zapcore.StringDurationEncoder
 	encoderConfig.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 		// Use UTC timezone for logs.
-		enc.AppendString(t.UTC().Format(time.RFC3339))
+		// Millisecond precision, so the order and spacing of events within a second stay visible.
+		enc.AppendString(t.UTC().Format("2006-01-02T15:04:05.000Z07:00"))
 	}
 
 	return encoderConfig

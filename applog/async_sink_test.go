@@ -86,12 +86,17 @@ func TestAsyncSinkBufferOverflow(t *testing.T) {
 	err := sink.Write(entry, nil)
 	assert.NoError(t, err)
 
-	// Second write should return cause overflow error since our buffer
-	// had size of 1 element and no more entries could be stored at the same time.
-	entry.Message = "second"
-	err = sink.Write(entry, nil)
-	assert.NotNil(t, err)
-	assert.EqualError(t, err, fmt.Sprintf("channel log buffer overflow (capacity: %d)", bufferSize))
+	// The buffer holds one entry. If the sink has already taken "first" (and is busy with it for 100 ms), "second"
+	// fills the buffer and "third" overflows; otherwise "second" overflows already. Either way, one of them must.
+	var overflow error
+	for _, msg := range []string{"second", "third"} {
+		entry.Message = msg
+		if err = sink.Write(entry, nil); err != nil {
+			overflow = err
+			break
+		}
+	}
+	assert.EqualError(t, overflow, fmt.Sprintf("channel log buffer overflow (capacity: %d)", bufferSize))
 }
 
 func TestAsyncSinkEnabled(t *testing.T) {

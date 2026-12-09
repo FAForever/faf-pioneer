@@ -51,6 +51,11 @@ func (a *Adapter) WriteLogEntryToRemote(entries []*applog.LogEntry) error {
 	return a.icebreakerClient.WriteLogEntryToRemote(entries)
 }
 
+// maxEventStreamBackoff caps the wait between reconnects of the icebreaker event stream. Every event sent while
+// the stream is down is lost, so after a network outage the adapter must listen again quickly: with 30 s it often
+// still waited long after the network was back, and missed the offers and answers of the recovery (FINDINGS F12).
+const maxEventStreamBackoff = 4 * time.Second
+
 func (a *Adapter) Start() error {
 	// Gather ICE servers and listen for signalling events.
 	sessionGameResponse, err := a.icebreakerClient.GetGameSession()
@@ -77,7 +82,7 @@ func (a *Adapter) Start() error {
 			case <-a.ctx.Done():
 				return
 			case <-time.After(backoff):
-				if backoff < 30*time.Second {
+				if backoff < maxEventStreamBackoff {
 					backoff *= 2
 				}
 			}
@@ -98,11 +103,12 @@ func (a *Adapter) Start() error {
 		applog.Error("No stun/turn servers available, potential server misconfiguration")
 	}
 
-	// Lookup for free UDP port that we can start using for game UDP connections and start `util.GameUDPProxy`.
-	gameUdpPort, err := util.GetFreeUdpPort()
+	// The UDP port the game will use for all peers. It stays reserved until CreateLobby hands it to the game.
+	gamePort, err := util.ReserveUdpPort()
 	if err != nil {
-		return fmt.Errorf("failed to find free udp peer port: %v", err)
+		return fmt.Errorf("failed to find free udp game port: %v", err)
 	}
+	gameUdpPort := gamePort.Port
 	applog.Debug("Selected UDP game port", zap.Uint("gamePort", gameUdpPort))
 
 	// Create new ICE peer manager that would manage connections to other players (peers)
@@ -117,6 +123,12 @@ func (a *Adapter) Start() error {
 		iceBreakerEventChannel,
 		a.gpgNetToGame,
 	)
+	peerManager.SetGameUdpPortRelease(gamePort.Release)
+	a.icebreakerClient.SetOnStreamReopened(peerManager.OnOwnStreamReopened)
+	go func() {
+		<-a.ctx.Done()
+		gamePort.Release()
+	}()
 
 	if peerManager.IsTurnRelayForced() {
 		applog.Debug("Forcing TURN relay on")

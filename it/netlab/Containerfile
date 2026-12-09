@@ -1,0 +1,7 @@
+# The network lab (it/netlab.go and the netlab-tagged tests): Go as go.mod wants it, and the tools the lab builds its
+# internet with (namespaces, NAT, netem) plus coturn as the lab's STUN/TURN server. Built and started by run.sh.
+FROM docker.io/library/golang:1.25.5-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iproute2 iptables coturn rsync procps iputils-ping conntrack tcpdump \
+    && rm -rf /var/lib/apt/lists/*

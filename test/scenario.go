@@ -705,7 +705,6 @@ func (s *ScenarioContext) findIndexByUID(uid int) int {
 }
 
 func (s *ScenarioContext) StartRoster(uids ...int) error {
-	var wg sync.WaitGroup
 	for _, uid := range uids {
 		idx := s.findIndexByUID(uid)
 		if idx < 0 {
@@ -715,7 +714,6 @@ func (s *ScenarioContext) StartRoster(uids ...int) error {
 			return err
 		}
 	}
-	_ = wg
 	return nil
 }
 
@@ -1309,11 +1307,11 @@ func makeCmd(bin string, args []string, withDlv bool, dlvPath string, dlvPort in
 		}
 		all = append(all, args...)
 		cmd := exec.Command(dlvPath, all...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+		cmd.SysProcAttr = newProcessGroupAttr()
 		return cmd
 	}
 	cmd := exec.Command(bin, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	cmd.SysProcAttr = newProcessGroupAttr()
 	return cmd
 }
 

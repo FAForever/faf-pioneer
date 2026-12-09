@@ -104,7 +104,8 @@ func (s *GpgNetServer) acceptConnection(conn net.Conn) {
 		zap.String("remoteAddr", conn.RemoteAddr().String()),
 	)
 
-	applog.FromContext(clientCtx).Info("New GPG-Net client (game) connected")
+	applog.FromContext(clientCtx).Info("New GPG-Net client (game) connected",
+		applog.Lifecycle(applog.LifecycleGameConnected))
 
 	// Wrap the connection in a buffered reader.
 	bufferReader := bufio.NewReader(conn)
@@ -250,7 +251,7 @@ func (s *GpgNetServer) ProcessMessage(rawMessage gpgnet.Message) gpgnet.Message 
 
 	switch msg := rawMessage.(type) {
 	case *gpgnet.CreateLobbyMessage:
-		targetPort := s.peerManager.GetGameUdpPort()
+		targetPort := s.peerManager.HandGameUdpPortToGame()
 
 		applog.FromContext(s.ctx).Info(
 			"Received create lobby message, swapping lobby port",
@@ -266,6 +267,7 @@ func (s *GpgNetServer) ProcessMessage(rawMessage gpgnet.Message) gpgnet.Message 
 	case *gpgnet.GameStateMessage:
 		applog.FromContext(s.ctx).Info(
 			"Local game gameState changed",
+			applog.Lifecycle(applog.LifecycleGameState),
 			zap.String("gameState", msg.State),
 		)
 
@@ -331,7 +333,8 @@ func (s *GpgNetServer) closeCurrentConnection() error {
 }
 
 func (s *GpgNetServer) handleGameConnectionLost() {
-	applog.FromContext(s.ctx).Info("Game connection has been lost, canceling context")
+	applog.FromContext(s.ctx).Info("Game connection has been lost, canceling context",
+		applog.Lifecycle(applog.LifecycleGameDisconnected))
 	s.peerManager.HandleGameDisconnected()
 	s.cancel()
 }
