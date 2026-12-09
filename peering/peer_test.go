@@ -528,3 +528,39 @@ func TestDrainQueue(t *testing.T) {
 	require.Equal(t, 2, drainQueue(queue))
 	require.Equal(t, 0, drainQueue(queue))
 }
+
+// The offerer's wait for the answer starts when its offer is published, not when the attempt starts: gathering
+// must not eat into the time the answer has to arrive.
+func TestAnswerTimeoutStartsWhenTheOfferIsPublished(t *testing.T) {
+	previousAnswer, previousUnpublished := answerTimeout, unpublishedAttemptTimeout
+	answerTimeout, unpublishedAttemptTimeout = 300*time.Millisecond, time.Minute
+	t.Cleanup(func() { answerTimeout, unpublishedAttemptTimeout = previousAnswer, previousUnpublished })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	published := make(chan time.Time, 1)
+	closed := make(chan time.Time, 1)
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) { published <- time.Now() }
+	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) {
+		if s == ice.ConnectionStateClosed {
+			closed <- time.Now()
+		}
+	}
+	require.NoError(t, p.ConnectOnce(nil))
+
+	var publishedAt, closedAt time.Time
+	select {
+	case publishedAt = <-published:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the offer was never published")
+	}
+	select {
+	case closedAt = <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the unanswered attempt never ended")
+	}
+	require.GreaterOrEqual(t, closedAt.Sub(publishedAt), answerTimeout-20*time.Millisecond,
+		"the attempt ended before the answer had its time")
+}

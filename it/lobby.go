@@ -5,6 +5,7 @@ package it
 import (
 	"faf-pioneer/gpgnet"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,7 +35,8 @@ const keepPassedRuns = 3
 var nextGameID atomic.Uint64
 
 func init() {
-	nextGameID.Store(uint64(time.Now().Unix()%1_000_000) * 1000)
+	// Random, so runs that share an icebreaker (e.g. two started in the same second) do not collide either.
+	nextGameID.Store(1_000_000_000 + rand.Uint64N(1_000_000_000))
 }
 
 // Lobby is one game: it plays the lobby server's part (who hosts, who joins, who connects to whom) and owns the

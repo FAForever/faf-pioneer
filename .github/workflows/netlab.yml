@@ -88,6 +88,8 @@ jobs:
           path: it/.netlab/
           retention-days: 14
           if-no-files-found: warn
+          # it/.netlab is a hidden directory, which upload-artifact leaves out by default.
+          include-hidden-files: true
 
       - name: Stop the stack
         if: always()

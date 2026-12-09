@@ -40,8 +40,8 @@ func TestLabNat(t *testing.T) {
 			result(l, "nat %q: link up %s / %s, pairs %s, 1<-2 %s",
 				tc.name, p.upA.Round(10*time.Millisecond), p.upB.Round(10*time.Millisecond), p.pairs(),
 				traffic["1<-2"])
-			if tc.direct && p.relayed() {
-				t.Errorf("relayed (%s), though a direct pair is possible", p.pairs())
+			if tc.direct && p.notDirect() {
+				t.Errorf("not direct (%s), though a direct pair is possible", p.pairs())
 			}
 			if p.upA > 15*time.Second || p.upB > 15*time.Second {
 				t.Errorf("link up after %s / %s", p.upA, p.upB)
@@ -59,8 +59,8 @@ func TestLabNatSameLanAddress(t *testing.T) {
 	traffic := l.Measure(5 * time.Second)
 	result(l, "same LAN address: link up %s / %s, pairs %s, 1<-2 %s", p.upA.Round(10*time.Millisecond),
 		p.upB.Round(10*time.Millisecond), p.pairs(), traffic["1<-2"])
-	if p.relayed() {
-		t.Errorf("relayed (%s)", p.pairs())
+	if p.notDirect() {
+		t.Errorf("not direct (%s)", p.pairs())
 	}
 	for link, s := range traffic {
 		if s.WrongSource > 0 || s.Received == 0 {
@@ -118,8 +118,8 @@ func TestLabLossyLink(t *testing.T) {
 							tc.imp.LossPercent)
 					}
 				}
-				if p.relayed() {
-					t.Errorf("relayed (%s) between two home routers", p.pairs())
+				if p.notDirect() {
+					t.Errorf("not direct (%s) between two home routers", p.pairs())
 				}
 				lost := count(p.a, "peer.state", 2, mark1) + count(p.b, "peer.state", 1, mark2)
 				if lost > 0 {
@@ -199,8 +199,8 @@ func TestLabOutage(t *testing.T) {
 						break
 					}
 				}
-				if p.relayed() {
-					t.Errorf("relayed after the outage (%s, before: %s)", p.pairs(), before)
+				if p.notDirect() {
+					t.Errorf("not direct after the outage (%s, before: %s)", p.pairs(), before)
 				}
 			})
 		}
@@ -358,8 +358,8 @@ func TestLabFarAway(t *testing.T) {
 				"lost %d, maxGap %s", tc.rtt, tc.signalling, p.upA.Round(10*time.Millisecond),
 				p.upB.Round(10*time.Millisecond), count(p.a, "attempt.gathering", 2, 0), p.pairs(),
 				s.LatencyAvg.Round(time.Millisecond), s.Lost, s.MaxGap.Round(time.Millisecond))
-			if p.relayed() {
-				t.Errorf("relayed (%s)", p.pairs())
+			if p.notDirect() {
+				t.Errorf("not direct (%s)", p.pairs())
 			}
 		})
 	}
@@ -388,8 +388,8 @@ func TestLabVirtualAdapters(t *testing.T) {
 			if p.upA > 15*time.Second {
 				t.Errorf("link up after %s with %d virtual adapters each", p.upA, n)
 			}
-			if p.relayed() {
-				t.Errorf("relayed (%s)", p.pairs())
+			if p.notDirect() {
+				t.Errorf("not direct (%s)", p.pairs())
 			}
 		})
 	}

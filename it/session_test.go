@@ -154,13 +154,18 @@ func TestGameDataBurst(t *testing.T) {
 	for _, burst := range []int{50, 200, 1000} {
 		mark := joiner.Log.Mark()
 		joiner.Game.ResetWindow()
+		before := host.Game.SentTo(joiner.UID)
 		host.Game.Burst(burst)
 		time.Sleep(time.Second)
 		got := joiner.Game.Traffic(host.UID)
 		dropped := len(joiner.Log.Find(mark, Lifecycle("gamedata.dropped")))
 		l.Note("burst of %d: %s, adapter drop warnings: %d", burst, got, dropped)
-		if burst <= 200 && (got.Lost > 0 || dropped > 0) {
-			t.Errorf("burst of %d datagrams: %d lost, %d drop warnings", burst, got.Lost, dropped)
+		// The burst's own datagrams must be in the window: if all of them were lost, the regular traffic after it
+		// would start the window and show no gap.
+		burstArrived := got.Received > 0 && got.FirstSeq <= before+1 && got.HighestSeq >= before+uint64(burst)
+		if burst <= 200 && (!burstArrived || got.Lost > 0 || dropped > 0) {
+			t.Errorf("burst of %d datagrams (sequence %d to %d): %s, %d drop warnings",
+				burst, before+1, before+uint64(burst), got, dropped)
 		}
 	}
 }
