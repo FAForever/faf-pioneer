@@ -30,8 +30,9 @@ const (
 	peerDisconnectedTimeout = time.Second * 10
 	// peerFailedTimeout is a duration without network activity before an Agent is considered
 	// failed after disconnected.
-	// Default is 25 Seconds.
-	peerFailedTimeout = time.Second * 30
+	// Default is 25 Seconds. With 30 s a link that cannot recover (the public address changed) froze the game for
+	// ~42 s before a new attempt started (FINDINGS F9); outages of up to ~20 s still recover on the old pair.
+	peerFailedTimeout = time.Second * 10
 	// peerKeepAliveInterval is an interval how often the ICE Agent sends extra traffic if there is no activity,
 	// if media is flowing no traffic will be sent.
 	peerKeepAliveInterval = time.Second * 5
@@ -64,7 +65,9 @@ type PeerManager struct {
 	icebreakerEvents     <-chan icebreaker.EventMessage
 	turnServer           []*stun.URI
 	gameUdpPort          uint
+	releaseGameUdpPort   func()
 	forceTurnRelay       bool
+	hostNetworks         []*net.IPNet
 	reconnectionRequests chan uint
 	gpgNetToGameChannel  chan<- gpgnet.Message
 }
@@ -89,6 +92,7 @@ func NewPeerManager(
 		turnServer:           turnServer,
 		gameUdpPort:          gameUdpPort,
 		forceTurnRelay:       launcherInfo.ForceTurnRelay || sessionInfo.ForceRelay,
+		hostNetworks:         launcherInfo.HostCandidateNetworks,
 		reconnectionRequests: make(chan uint, maxLobbyPeers),
 		gpgNetToGameChannel:  gpgNetToGameChannel,
 	}
@@ -104,6 +108,19 @@ func NewPeerManager(
 
 func (p *PeerManager) IsTurnRelayForced() bool {
 	return p.forceTurnRelay
+}
+
+// SetGameUdpPortRelease sets what frees the game's UDP port for the game to bind (see HandGameUdpPortToGame).
+func (p *PeerManager) SetGameUdpPortRelease(release func()) {
+	p.releaseGameUdpPort = release
+}
+
+// HandGameUdpPortToGame frees the reserved game UDP port and returns it, right before it is sent to the game.
+func (p *PeerManager) HandGameUdpPortToGame() uint {
+	if p.releaseGameUdpPort != nil {
+		p.releaseGameUdpPort()
+	}
+	return p.gameUdpPort
 }
 
 func (p *PeerManager) GetGameUdpPort() uint {
@@ -213,7 +230,7 @@ func (p *PeerManager) handleIceBreakerEvent(msg icebreaker.EventMessage) {
 	switch event := msg.(type) {
 	case *icebreaker.ConnectedMessage:
 		applog.Info("Connecting to peer", zap.Any("event", event))
-		p.addPeerIfMissing(event.SenderID)
+		p.onRemoteSubscribed(event.SenderID)
 	case *icebreaker.CandidatesMessage:
 		applog.Info("Received CandidatesMessage", zap.Any("event", event))
 
@@ -244,6 +261,58 @@ func (p *PeerManager) handleIceBreakerEvent(msg icebreaker.EventMessage) {
 	}
 }
 
+// remoteSubscribeSettle is how long to wait after the icebreaker announced that a player (re)subscribed to its
+// events before offering to that player. The icebreaker announces the subscription before it is attached, and
+// does not replay events: an offer sent right away can be lost (FINDINGS F1).
+var remoteSubscribeSettle = time.Second
+
+// onRemoteSubscribed handles a player's (re)subscription to the icebreaker events: a new player gets a peer (the
+// offerer then offers), and an offer still waiting for that player's answer is repeated, since the player was not
+// listening when it was sent (its event stream reconnected, or its adapter restarted).
+func (p *PeerManager) onRemoteSubscribed(playerId uint) {
+	announced := time.Now()
+	time.AfterFunc(remoteSubscribeSettle, func() {
+		if p.ctx.Err() != nil {
+			return
+		}
+		peer, exists := p.GetPeerById(playerId)
+		if !exists {
+			p.addPeerIfMissing(playerId)
+			return
+		}
+		// Only an offer sent before the subscription was announced can have been missed; repeating a newer one
+		// would replace an attempt that is about to be answered.
+		if peer.AwaitingAnswerSince(announced) {
+			applog.FromContext(peer.ctx).Info("Player resubscribed while our offer waits for an answer, offering again")
+			if err := peer.ConnectOnce(p.turnServer); err != nil {
+				applog.FromContext(peer.ctx).Warn("Offering again failed", zap.Error(err))
+				p.scheduleReconnection(playerId)
+			}
+			return
+		}
+		p.addPeerIfMissing(playerId)
+	})
+}
+
+// OnOwnStreamReopened handles our own icebreaker event stream opening again: answers sent to us while it was down
+// are lost, so every offer still waiting for an answer is repeated (after the same settle time, as the other
+// players learn about our subscription the same way).
+func (p *PeerManager) OnOwnStreamReopened() {
+	reopened := time.Now()
+	time.AfterFunc(remoteSubscribeSettle, func() {
+		for _, id := range p.GetAllPeerIds() {
+			peer, ok := p.GetPeerById(id)
+			if !ok || !peer.AwaitingAnswerSince(reopened) {
+				continue
+			}
+			applog.FromContext(peer.ctx).Info("Our event stream reopened while our offer waits for an answer, offering again")
+			if err := peer.ConnectOnce(p.turnServer); err != nil {
+				p.scheduleReconnection(id)
+			}
+		}
+	})
+}
+
 func (p *PeerManager) AddPeerIfMissing(playerId uint) PeerMeta {
 	return p.addPeerIfMissing(playerId)
 }
@@ -260,6 +329,8 @@ func (p *PeerManager) GetPeerById(playerId uint) (*Peer, bool) {
 }
 
 func (p *PeerManager) GetAllPeerIds() []uint {
+	p.peersMu.Lock()
+	defer p.peersMu.Unlock()
 	ids := make([]uint, 0, len(p.peers))
 	for id := range p.peers {
 		ids = append(ids, id)
@@ -268,10 +339,18 @@ func (p *PeerManager) GetAllPeerIds() []uint {
 }
 
 func (p *PeerManager) removePeer(playerId uint) {
+	// Called from the GPGNet and the icebreaker event goroutines; closing happens outside the lock, as the
+	// peer's callbacks may take it.
+	p.peersMu.Lock()
 	peer := p.peers[playerId]
+	delete(p.peers, playerId)
+	p.peersMu.Unlock()
 	if peer != nil {
 		_ = peer.Close()
-		delete(p.peers, playerId)
+		applog.Info("Peer removed",
+			applog.Lifecycle(applog.LifecyclePeerRemoved),
+			zap.Uint("remotePlayerId", playerId),
+		)
 	}
 }
 
@@ -300,7 +379,11 @@ func (p *PeerManager) addPeerIfMissing(playerId uint) *Peer {
 		return nil
 	}
 
-	applog.Info("Creating new peer", zap.Uint("playerId", playerId))
+	applog.Info("Creating new peer",
+		applog.Lifecycle(applog.LifecyclePeerCreated),
+		zap.Uint("remotePlayerId", playerId),
+		zap.Bool("localOfferer", isOfferer),
+	)
 	newPeer, err := CreatePeer(
 		p.ctx,
 		isOfferer,
@@ -347,6 +430,7 @@ func (p *PeerManager) reconnectPeer(playerId uint) {
 func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) {
 	applog.FromContext(peer.ctx).Info(
 		"Peer connection state has changed",
+		applog.Lifecycle(applog.LifecyclePeerState),
 		zap.String("state", state.String()),
 	)
 
@@ -379,6 +463,7 @@ func (p *PeerManager) onPeerStateChanged(peer *Peer, state ice.ConnectionState) 
 
 		applog.FromContext(peer.ctx).Info(
 			"Selected candidate pair",
+			applog.Lifecycle(applog.LifecyclePeerSelectedPair),
 			zap.String("localType", local.Type().String()),
 			zap.String("local", net.JoinHostPort(local.Address(), strconv.Itoa(local.Port()))),
 			zap.String("remoteType", remote.Type().String()),
@@ -420,12 +505,23 @@ func (p *PeerManager) onPeerCandidatesGathered(remotePeer uint) onPeerCandidates
 		if errors.Is(err, errOutdatedCandidates) {
 			return // a newer attempt has its own credentials, never send outdated ones
 		}
+		if err == nil {
+			applog.Info("Sent candidates",
+				applog.Lifecycle(applog.LifecycleCandidatesSent),
+				zap.Uint("remotePlayerId", remotePeer),
+				zap.String("ufrag", session.Ufrag),
+				zap.Int("candidates", len(candidates)),
+			)
+		}
 		if err != nil {
-			applog.Error("Failed to send candidates",
-				zap.Uint("playerId", p.localUserId),
+			applog.Error("Failed to send candidates, abandoning the attempt",
+				zap.Uint("remotePlayerId", remotePeer),
 				zap.Error(err),
 			)
-			go p.retrySendCandidates(remotePeer, send, 5)
+			// Retrying the same candidates used to deliver offers gathered while the network was down (host
+			// candidates only) once it was back; the attempt then could not connect and held the link for
+			// connectTimeout (FINDINGS F8). A fresh attempt gathers again.
+			go p.abandonAttempt(remotePeer, stillCurrent)
 		}
 	}
 }
@@ -449,20 +545,24 @@ func (p *PeerManager) awaitInFlightCandidateSends() {
 	})
 }
 
-func (p *PeerManager) retrySendCandidates(remote uint, send func() error, attempts int) {
-	for i := 0; i < attempts && p.ctx.Err() == nil; i++ {
-		d := time.Second * time.Duration(1<<i) // 1s, 2s, 4s, 8s, 16s
-		select {
-		case <-time.After(d):
-		case <-p.ctx.Done():
-			return
-		}
-		err := send()
-		if err == nil || errors.Is(err, errOutdatedCandidates) {
-			return
-		}
+// candidateSendRetryDelay is how long after a failed candidate send the attempt is abandoned; the offerer then
+// starts a new one (a variable for tests).
+var candidateSendRetryDelay = 2 * time.Second
+
+// abandonAttempt ends the current attempt with remote after its candidates could not be sent, unless a newer
+// attempt has started meanwhile. The offerer reconnects with a fresh attempt; the answerer waits for the next
+// offer, which comes at the latest when the offerer's answer timeout ends its attempt.
+func (p *PeerManager) abandonAttempt(remote uint, stillCurrent func() bool) {
+	select {
+	case <-time.After(candidateSendRetryDelay):
+	case <-p.ctx.Done():
+		return
 	}
-	p.scheduleReconnection(remote)
+	peer, ok := p.GetPeerById(remote)
+	if !ok || !stillCurrent() {
+		return
+	}
+	peer.endAttempt()
 }
 
 func (p *PeerManager) HandleGameDisconnected() {

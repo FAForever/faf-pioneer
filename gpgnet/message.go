@@ -57,30 +57,32 @@ func (m *BaseMessage) Build(_ []interface{}) (Message, error) {
 	return m, fmt.Errorf("should not be called for base message")
 }
 
-type messageBuilder = func(args []interface{}) (Message, error)
-
-var messagesRegistry = map[MessageCommand]messageBuilder{
-	MessageCommandCreateLobby:        new(CreateLobbyMessage).Build,
-	MessageCommandHostGame:           new(HostGameMessage).Build,
-	MessageCommandJoinGame:           new(JoinGameMessage).Build,
-	MessageCommandConnectToPeer:      new(ConnectToPeerMessage).Build,
-	MessageCommandDisconnectFromPeer: new(DisconnectFromPeerMessage).Build,
-	MessageCommandGameState:          new(GameStateMessage).Build,
-	MessageCommandGameEnded:          new(GameEndedMessage).Build,
-	MessageCommandGameFull:           new(GameFullMessage).Build,
-	MessageCommandGameOption:         new(GameOptionMessage).Build,
-	MessageCommandChat:               new(ChatMessage).Build,
-	MessageCommandJsonStats:          new(JsonStatsMessage).Build,
-	MessageCommandGameResult:         new(GameResultMessage).Build,
+// messageConstructors create an empty message per command; TryParse builds each parsed message into a new one.
+// The registry used to hold method values like new(JoinGameMessage).Build, bound to a single instance per command:
+// every parsed message of a command was then the same value, and a message still waiting in a channel was
+// overwritten by the next one of its kind (e.g. the GameResult of each army at the end of a match).
+var messageConstructors = map[MessageCommand]func() Message{
+	MessageCommandCreateLobby:        func() Message { return new(CreateLobbyMessage) },
+	MessageCommandHostGame:           func() Message { return new(HostGameMessage) },
+	MessageCommandJoinGame:           func() Message { return new(JoinGameMessage) },
+	MessageCommandConnectToPeer:      func() Message { return new(ConnectToPeerMessage) },
+	MessageCommandDisconnectFromPeer: func() Message { return new(DisconnectFromPeerMessage) },
+	MessageCommandGameState:          func() Message { return new(GameStateMessage) },
+	MessageCommandGameEnded:          func() Message { return new(GameEndedMessage) },
+	MessageCommandGameFull:           func() Message { return new(GameFullMessage) },
+	MessageCommandGameOption:         func() Message { return new(GameOptionMessage) },
+	MessageCommandChat:               func() Message { return new(ChatMessage) },
+	MessageCommandJsonStats:          func() Message { return new(JsonStatsMessage) },
+	MessageCommandGameResult:         func() Message { return new(GameResultMessage) },
 }
 
 func (m *BaseMessage) TryParse() (Message, error) {
-	builder, exists := messagesRegistry[m.Command]
+	newMessage, exists := messageConstructors[m.Command]
 	if !exists {
 		return m, nil
 	}
 
-	msg, err := builder(m.Args)
+	msg, err := newMessage().Build(m.Args)
 	if err != nil {
 		applog.Error("Failed to build GPG-Net message",
 			zap.String("command", m.Command),

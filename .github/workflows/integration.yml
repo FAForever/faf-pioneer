@@ -1,0 +1,78 @@
+# Integration tests (it/): real adapters against the real faf-icebreaker (dev profile) and eturnal, started with
+# docker compose. Linux only: the Windows and macOS runners cannot run the Linux containers.
+# The tests that reproduce open findings (knownIssue) are skipped here; run them on purpose with the dispatch input.
+
+name: Integration tests
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      known_issues:
+        description: Also run the reproductions of open findings (PIONEER_IT_KNOWN_ISSUES=1)
+        type: boolean
+        default: false
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    # The test step times out first, so the run directories still get uploaded.
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          cache: true
+          go-version-file: go.mod
+
+      - name: Pull the stack's images
+        run: docker compose -f it/compose.yaml pull --quiet
+
+      - name: Integration tests
+        timeout-minutes: 35
+        env:
+          PIONEER_IT_KNOWN_ISSUES: ${{ inputs.known_issues && '1' || '' }}
+        # bash -o pipefail (GitHub's default shell does not set it): a failing go test must fail the step,
+        # although tee succeeds.
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags integration -count=1 -v -timeout 30m ./it/ 2>&1 | tee it-output.log
+
+      - name: List failed runs
+        if: always()
+        run: |
+          failed=$(grep -l FAILED it/.runs/*/*/result.txt 2>/dev/null | xargs -r -n1 dirname || true)
+          if [ -n "$failed" ]; then
+            { echo "### Failed test runs"; echo; for d in $failed; do echo "- \`${d#it/.runs/}\`"; done; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Icebreaker log
+        if: failure()
+        run: docker compose -f it/compose.yaml logs --no-color faf-icebreaker eturnal > it/.runs/stack.log 2>&1 || true
+
+      - name: Upload the run directories
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-test-runs
+          path: |
+            it/.runs/
+            it-output.log
+          retention-days: 14
+          if-no-files-found: ignore
+          # it/.runs is a hidden directory, which upload-artifact leaves out by default.
+          include-hidden-files: true
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f it/compose.yaml down -v || true

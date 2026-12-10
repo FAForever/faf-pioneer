@@ -28,3 +28,6 @@ go.work.sum
 *.log
 logs/
 output/
+
+# Integration test runs (it/lobby.go)
+it/.runs/

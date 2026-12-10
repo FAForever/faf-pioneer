@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"resty.dev/v3"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +36,15 @@ type Client struct {
 	addressRegistrationTimeout time.Duration
 	eventRequestTimeout        time.Duration
 	ctx                        context.Context
+
+	streamOpenedBefore atomic.Bool
+	onStreamReopened   atomic.Pointer[func()]
+}
+
+// SetOnStreamReopened sets what to call when the event stream opens again after it had been open before: the
+// events sent while it was down are lost.
+func (c *Client) SetOnStreamReopened(callback func()) {
+	c.onStreamReopened.Store(&callback)
 }
 
 func NewClient(ctx context.Context, apiRoot string, gameId uint64, accessToken string) *Client {
@@ -58,11 +68,13 @@ func NewClient(ctx context.Context, apiRoot string, gameId uint64, accessToken s
 
 func newHTTPClient(accessToken string, network string) *resty.Client {
 	client := resty.New()
+	transport, err := client.HTTPTransport()
+	if err != nil {
+		panic(fmt.Sprintf("creating HTTP client: %v", err))
+	}
+	// Pooled connections are reused for event posts; notice dead ones as quickly as the event stream does.
+	transport.DialContext = newKeepAliveDialer().DialContext
 	if network != "" {
-		transport, err := client.HTTPTransport()
-		if err != nil {
-			panic(fmt.Sprintf("creating address-family HTTP client: %v", err))
-		}
 		dialContext := transport.DialContext
 		transport.DialContext = func(ctx context.Context, _ string, address string) (net.Conn, error) {
 			return dialContext(ctx, network, address)
@@ -238,8 +250,23 @@ func (c *Client) registerAddresses() {
 	waitGroup.Wait()
 }
 
+// SendEvent posts an event. If that fails it retries once on a new connection: after the local address changed
+// (DHCP renewal, Wi-Fi switch, a new public address) the pooled connection is dead, and the failed post used to
+// cost the ICE attempt it belonged to (FINDINGS F13). Each try gets half the event request timeout.
 func (c *Client) SendEvent(msg EventMessage) error {
-	ctx, cancel := context.WithTimeout(c.ctx, c.eventRequestTimeout)
+	err := c.sendEventOnce(msg)
+	if err == nil || c.ctx.Err() != nil {
+		return err
+	}
+	if transport, transportErr := c.httpClient.HTTPTransport(); transportErr == nil {
+		transport.CloseIdleConnections()
+	}
+	applog.Info("Posting an event failed, retrying on a new connection", zap.Error(err))
+	return c.sendEventOnce(msg)
+}
+
+func (c *Client) sendEventOnce(msg EventMessage) error {
+	ctx, cancel := context.WithTimeout(c.ctx, c.eventRequestTimeout/2)
 	defer cancel()
 
 	err := c.withSessionToken(ctx)
@@ -272,6 +299,35 @@ func (c *Client) SendEvent(msg EventMessage) error {
 	return nil
 }
 
+// Keepalive of the event stream's TCP connection. The stream is idle for minutes during a match, and when the
+// local address goes away (DHCP renewal, Wi-Fi access point switch) nothing ends it: the operating system's
+// default keepalive (Go: 15-30 s idle, then probes 15-30 s apart, 8-10 probes) took ~3 min to notice, and every
+// event sent meanwhile was lost (FINDINGS F5). With these values a dead connection ends after ~14 s, before ICE
+// declares the game link failed (~20 s), so the stream is back when the new ICE attempt needs it.
+const (
+	eventStreamKeepAliveIdle     = 5 * time.Second
+	eventStreamKeepAliveInterval = 3 * time.Second
+	eventStreamKeepAliveCount    = 3
+)
+
+func newKeepAliveDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout: 10 * time.Second,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     eventStreamKeepAliveIdle,
+			Interval: eventStreamKeepAliveInterval,
+			Count:    eventStreamKeepAliveCount,
+		},
+	}
+}
+
+func newEventStreamTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = newKeepAliveDialer().DialContext
+	return transport
+}
+
 func (c *Client) Listen(channel chan EventMessage) (bool, error) {
 	err := c.withSessionToken(c.ctx)
 
@@ -283,11 +339,18 @@ func (c *Client) Listen(channel chan EventMessage) (bool, error) {
 	connected := false
 
 	eventSource := resty.NewSSESource().
+		SetTransport(newEventStreamTransport()).
 		SetURL(url).
 		SetContext(c.ctx).
 		SetHeader("Authorization", fmt.Sprintf("Bearer %s", c.sessionToken)).
 		OnOpen(func(_ string, _ http.Header) {
 			connected = true
+			reopened := c.streamOpenedBefore.Swap(true)
+			applog.Info("ICE-Breaker event stream open", applog.Lifecycle(applog.LifecycleSignallingOpen),
+				zap.Bool("reopened", reopened))
+			if callback := c.onStreamReopened.Load(); reopened && callback != nil {
+				go (*callback)()
+			}
 		}).
 		OnMessage(func(message any) {
 			restyEvent, ok := message.(*resty.SSE)
@@ -342,7 +405,8 @@ func (c *Client) Listen(channel chan EventMessage) (bool, error) {
 		eventSource.AddHeader("X-HMAC", hmac)
 	}
 
-	applog.Info("Listening for ICE-Breaker API (server-side) events", zap.String("url", url))
+	applog.Info("Listening for ICE-Breaker API (server-side) events",
+		applog.Lifecycle(applog.LifecycleSignallingListening), zap.String("url", url))
 
 	done := make(chan struct{})
 	defer close(done)
@@ -355,6 +419,11 @@ func (c *Client) Listen(channel chan EventMessage) (bool, error) {
 	}()
 
 	err = eventSource.Get()
+	applog.Info("ICE-Breaker event stream closed",
+		applog.Lifecycle(applog.LifecycleSignallingClosed),
+		zap.Bool("wasOpen", connected),
+		zap.Error(err),
+	)
 
 	if err != nil {
 		return connected, fmt.Errorf("could not attach to message event endpoint: %w", err)

@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"flag"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,4 +92,26 @@ func TestRedactAdjacentAccessTokenFlags(t *testing.T) {
 
 	assert.NotContains(t, redacted, "secret")
 	assert.Equal(t, []string{"extra", "--access-token", "<redacted>", "<redacted>"}, redacted)
+}
+
+func TestParseNetworks(t *testing.T) {
+	networks, err := parseNetworks(" 127.0.0.0/8, 10.0.0.1 ,::1,")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range networks {
+		got = append(got, n.String())
+	}
+	want := []string{"127.0.0.0/8", "10.0.0.1/32", "::1/128"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	if networks, err := parseNetworks(""); err != nil || len(networks) != 0 {
+		t.Errorf("empty list: %v, %v", networks, err)
+	}
+	if _, err := parseNetworks("127.0.0.0/8,not-an-ip"); err == nil {
+		t.Error("an invalid entry must fail")
+	}
 }

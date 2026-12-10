@@ -498,3 +498,86 @@ func TestTimedOutAttemptClosesItsAgent(t *testing.T) {
 	defer p.mu.Unlock()
 	require.Nil(t, p.agent, "the timed-out agent must be closed")
 }
+
+// The offerer waits for an answer until the remote's candidates arrive; that is when a lost offer can be repeated.
+func TestAwaitingAnswerUntilTheAnswerArrives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	offerer := newTestPeer(t, ctx, true, listenGame(t))
+	offerer.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	require.False(t, offerer.AwaitingAnswer(), "no attempt yet")
+	require.NoError(t, offerer.ConnectOnce(nil))
+	require.True(t, offerer.AwaitingAnswer())
+
+	offerer.mu.Lock()
+	gen := offerer.agentGen
+	offerer.mu.Unlock()
+	offerer.endStalledAttempt(gen)
+	require.False(t, offerer.AwaitingAnswer(), "an ended attempt waits for nothing")
+
+	answerer := newTestPeer(t, ctx, false, listenGame(t))
+	require.False(t, answerer.AwaitingAnswer(), "the answerer never waits for an answer")
+}
+
+// Packets queued while there was no connection are dropped when a connection starts.
+func TestDrainQueue(t *testing.T) {
+	queue := make(chan []byte, 4)
+	queue <- []byte{1}
+	queue <- []byte{2}
+	require.Equal(t, 2, drainQueue(queue))
+	require.Equal(t, 0, drainQueue(queue))
+}
+
+// The offerer's wait for the answer starts when its offer is published, not when the attempt starts: gathering
+// must not eat into the time the answer has to arrive.
+func TestAnswerTimeoutStartsWhenTheOfferIsPublished(t *testing.T) {
+	previousAnswer, previousUnpublished := answerTimeout, unpublishedAttemptTimeout
+	answerTimeout, unpublishedAttemptTimeout = 300*time.Millisecond, time.Minute
+	t.Cleanup(func() { answerTimeout, unpublishedAttemptTimeout = previousAnswer, previousUnpublished })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	published := make(chan time.Time, 1)
+	closed := make(chan time.Time, 1)
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) { published <- time.Now() }
+	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) {
+		if s == ice.ConnectionStateClosed {
+			closed <- time.Now()
+		}
+	}
+	require.NoError(t, p.ConnectOnce(nil))
+
+	var publishedAt, closedAt time.Time
+	select {
+	case publishedAt = <-published:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the offer was never published")
+	}
+	select {
+	case closedAt = <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the unanswered attempt never ended")
+	}
+	require.GreaterOrEqual(t, closedAt.Sub(publishedAt), answerTimeout-20*time.Millisecond,
+		"the attempt ended before the answer had its time")
+}
+
+// Only an offer from an attempt started before a resubscription can have been missed by it.
+func TestAwaitingAnswerSinceComparesWithTheAttemptStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	before := time.Now()
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, p.ConnectOnce(nil))
+	time.Sleep(5 * time.Millisecond)
+	after := time.Now()
+
+	require.False(t, p.AwaitingAnswerSince(before), "the attempt started after that time")
+	require.True(t, p.AwaitingAnswerSince(after), "the attempt started before that time and is unanswered")
+}

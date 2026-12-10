@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,8 +18,20 @@ import (
 	"go.uber.org/zap"
 )
 
-// connectTimeout is the time we give a single ICE attempt to find a working candidate pair (a variable for tests).
-var connectTimeout = 30 * time.Second
+// connectTimeout is the time we give the connectivity checks of one ICE attempt to find a working candidate pair,
+// once both sides' candidates are known (a variable for tests). In the network lab the slowest working check phase
+// took a few seconds (5 % loss, TURN over TCP only). An attempt gathered while the network was down (host candidates
+// only) cannot connect; with 30 s it held the link for 20 s after the network was back (FINDINGS F8).
+var connectTimeout = 10 * time.Second
+
+// answerTimeout is how long the offerer waits for the answer once its offer is sent, before it offers again (a
+// variable for tests). A lost offer or answer used to cost the whole connectTimeout (FINDINGS F1). It covers the
+// signalling round trip plus the answerer's gathering (at most gatherDeadline): at 4 s signalling latency each way
+// that is 4 + 3 + 4 = 11 s. The offerer's own gathering comes before the timer starts.
+var answerTimeout = 12 * time.Second
+
+// unpublishedAttemptTimeout ends an offerer's attempt whose offer was never published at all (a variable for tests).
+var unpublishedAttemptTimeout = 2 * answerTimeout
 
 const (
 	// gameReadBufferSize must fit any datagram the game sends.
@@ -71,6 +84,7 @@ type Peer struct {
 	agentGen uint64
 	// attempt is the attempt number of the current agent: the one we offered, or the one of the offer we answer.
 	attempt         uint32
+	attemptStarted  time.Time
 	state           ice.ConnectionState
 	dialStarted     bool
 	usedRemoteUfrag string
@@ -78,6 +92,8 @@ type Peer struct {
 	connCancel      context.CancelFunc
 
 	forceTurnRelay bool
+	// hostNetworks, when not empty, limits the host candidates to these networks (launcher.Info).
+	hostNetworks []*net.IPNet
 	// gatherDeadline overrides the default gatherDeadline (tests only).
 	gatherDeadline        time.Duration
 	reconnectionScheduled bool
@@ -150,6 +166,7 @@ func CreatePeer(
 		attempts:             peerManager.attemptCounter(peerId),
 		iceServers:           peerManager.turnServer,
 		forceTurnRelay:       peerManager.forceTurnRelay,
+		hostNetworks:         peerManager.hostNetworks,
 	}, nil
 }
 
@@ -177,10 +194,11 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 		return err
 	}
 
-	// If the answer never reaches us (signalling down on either side, or the remote cannot gather) no connect
-	// attempt would start and nothing would ever replace this agent. End the attempt then, so that a
-	// reconnection gets scheduled.
-	time.AfterFunc(connectTimeout, func() { p.endStalledAttempt(gen) })
+	// If the answer never reaches us (lost in signalling, signalling down on either side, or the remote cannot
+	// gather) no connect attempt would start and nothing would ever replace this agent. End the attempt then, so
+	// that a reconnection gets scheduled: answerTimeout after the offer is sent (see startAttemptLocked), and
+	// here in case it never is.
+	time.AfterFunc(unpublishedAttemptTimeout, func() { p.endStalledAttempt(gen) })
 	return nil
 }
 
@@ -207,6 +225,7 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 	gen := p.agentGen
 	p.agent = agent
 	p.attempt = attempt
+	p.attemptStarted = time.Now()
 	p.state = ice.ConnectionStateNew
 	p.dialStarted = false
 	p.usedRemoteUfrag = ""
@@ -231,6 +250,10 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 		}
 		p.onCandidatesGathered(&icebreaker.IceSession{Ufrag: ufrag, Pwd: pwd}, candidates,
 			func() bool { return p.isCurrentAgent(gen) })
+		if role == ufragRoleOffer {
+			// The offer is out (or its send failed, which ends the attempt anyway): wait for the answer.
+			time.AfterFunc(answerTimeout, func() { p.endStalledAttempt(gen) })
+		}
 	}
 
 	if err := agent.OnCandidate(func(c ice.Candidate) {
@@ -249,6 +272,7 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 	}
 
 	applog.FromContext(p.ctx).Info("Gathering ICE candidates",
+		applog.Lifecycle(applog.LifecycleAttemptGathering),
 		zap.Bool("relayOnly", p.forceTurnRelay),
 		zap.Uint32("attempt", attempt),
 		zap.String("role", string(role)),
@@ -285,7 +309,27 @@ func (p *Peer) newAgent(iceServers []*stun.URI, localUfrag string) (*ice.Agent, 
 	failedTimeout := peerFailedTimeout
 	keepAliveInterval := peerKeepAliveInterval
 
+	var ipFilter func(net.IP) bool
+	includeLoopback := false
+	if len(p.hostNetworks) > 0 {
+		ipFilter = func(ip net.IP) bool {
+			for _, network := range p.hostNetworks {
+				if network.Contains(ip) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, network := range p.hostNetworks {
+			if network.IP.IsLoopback() {
+				includeLoopback = true
+			}
+		}
+	}
+
 	return ice.NewAgent(&ice.AgentConfig{
+		IPFilter:            ipFilter,
+		IncludeLoopback:     includeLoopback,
 		LocalUfrag:          localUfrag,
 		Urls:                iceServers,
 		NetworkTypes:        []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
@@ -441,6 +485,13 @@ func (p *Peer) connect(agent *ice.Agent, gen uint64, remoteUfrag, remotePwd stri
 	p.connCancel = connCancel
 	p.mu.Unlock()
 
+	// What the game sent while there was no connection, and what is left over from an earlier one, is stale by
+	// now (up to the queue's length of game time, FINDINGS F6). Start the new connection with fresh data.
+	if dropped := drainQueue(p.gameToIceChannel) + drainQueue(p.iceToGameChannel); dropped > 0 {
+		applog.FromContext(p.ctx).Info("Dropped game packets queued before the connection",
+			zap.Int("packets", dropped))
+	}
+
 	applog.FromContext(p.ctx).Info("ICE connection established, forwarding game data")
 
 	go p.forwardIceToGame(connCtx, conn)
@@ -464,7 +515,8 @@ func (p *Peer) forwardIceToGame(ctx context.Context, conn *ice.Conn) {
 		case <-ctx.Done():
 			return
 		default:
-			applog.FromContext(p.ctx).Warn("Dropping received game packet, data to game queue full")
+			applog.FromContext(p.ctx).Warn("Dropping received game packet, data to game queue full",
+				applog.Lifecycle(applog.LifecycleGamePacketDropped))
 		}
 	}
 }
@@ -492,6 +544,50 @@ func (p *Peer) effectiveGatherDeadline() time.Duration {
 	return gatherDeadline
 }
 
+// endAttempt closes the agent of the current attempt and reports it closed, so the offerer schedules a new one.
+func (p *Peer) endAttempt() {
+	p.mu.Lock()
+	running := p.agent != nil && !p.closed
+	if running {
+		p.closeAgentLocked()
+	}
+	p.mu.Unlock()
+	if running && p.onStateChanged != nil {
+		p.onStateChanged(p, ice.ConnectionStateClosed)
+	}
+}
+
+// drainQueue empties a packet queue without blocking and returns how many packets it removed.
+func drainQueue(queue chan []byte) int {
+	dropped := 0
+	for {
+		select {
+		case _, ok := <-queue:
+			if !ok {
+				return dropped // closed by Peer.Close meanwhile
+			}
+			dropped++
+		default:
+			return dropped
+		}
+	}
+}
+
+// AwaitingAnswer reports whether this is the offerer and its current attempt still waits for the answer.
+func (p *Peer) AwaitingAnswer() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offerer && p.agent != nil && !p.dialStarted && !p.closed
+}
+
+// AwaitingAnswerSince reports whether the offerer's current attempt, started before t, still waits for the answer:
+// its offer may have gone out while the remote (or we) did not listen. An attempt started after t needs no repeat.
+func (p *Peer) AwaitingAnswerSince(t time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offerer && p.agent != nil && !p.dialStarted && !p.closed && p.attemptStarted.Before(t)
+}
+
 func (p *Peer) isCurrentAgent(gen uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -512,7 +608,8 @@ func (p *Peer) endStalledAttempt(gen uint64) {
 	if !stalled {
 		return
 	}
-	applog.FromContext(p.ctx).Warn("No remote candidates received in time, restarting ICE attempt")
+	applog.FromContext(p.ctx).Warn("No remote candidates received in time, restarting ICE attempt",
+		applog.Lifecycle(applog.LifecycleAttemptStalled))
 	if p.onStateChanged != nil {
 		p.onStateChanged(p, ice.ConnectionStateClosed)
 	}

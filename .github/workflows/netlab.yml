@@ -1,0 +1,96 @@
+# The network lab (it/netlab.go, it/netlab/run.sh): players behind simulated NATs, on lossy, slow or failing links,
+# built from network namespaces in a privileged container. Too slow for every push, so it runs on demand only: from
+# the Actions tab, or on a pull request carrying the label "netlab" (again on every push to it while the label is on).
+# Each job is one slice of the lab; the stack of it/compose.yaml runs on the runner and the lab container joins its
+# network.
+
+name: Network lab
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      known_issues:
+        description: Also run the reproductions of open findings (PIONEER_IT_KNOWN_ISSUES=1)
+        type: boolean
+        default: false
+  pull_request:
+    types: [ labeled, synchronize ]
+
+jobs:
+  netlab:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'netlab')
+    name: netlab (${{ matrix.slice }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slice: nat-traversal
+            run: ^TestLabNat
+          - slice: degraded-links
+            run: ^(TestLabLossyLink|TestLabFarAway)$
+          - slice: outages
+            run: ^TestLabOutage$
+          - slice: network-changes
+            run: ^(TestLabAddressChange|TestLabTurnBlocked|TestLabVirtualAdapters)$
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Load netem
+        # The container cannot load kernel modules; the runner's kernel keeps netem in the extra modules.
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+
+      - name: Start the stack
+        run: |
+          docker compose -f it/compose.yaml up -d --wait --quiet-pull mariadb rabbitmq faf-icebreaker eturnal
+          docker compose -f it/compose.yaml run --rm turn-server-entry
+
+      - name: Run the lab
+        timeout-minutes: 35
+        env:
+          PIONEER_IT_CONTAINER_CLI: docker
+          PIONEER_IT_KNOWN_ISSUES: ${{ inputs.known_issues && '1' || '' }}
+        run: it/netlab/run.sh -run '${{ matrix.run }}'
+
+      - name: Measured numbers
+        if: always()
+        run: |
+          if [ -s it/.netlab/results.txt ]; then
+            { echo "### ${{ matrix.slice }}"; echo; echo '```'; cut -c1-400 it/.netlab/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Icebreaker log
+        if: failure()
+        run: docker compose -f it/compose.yaml logs --no-color faf-icebreaker > it/.netlab/stack.log 2>&1 || true
+
+      - name: Hand the output back to the runner user
+        # The container writes it as root.
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" it/.netlab || true
+
+      - name: Upload the run directories
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: netlab-runs-${{ matrix.slice }}
+          path: it/.netlab/
+          retention-days: 14
+          if-no-files-found: warn
+          # it/.netlab is a hidden directory, which upload-artifact leaves out by default.
+          include-hidden-files: true
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f it/compose.yaml down -v || true
