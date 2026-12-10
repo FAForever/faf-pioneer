@@ -564,3 +564,20 @@ func TestAnswerTimeoutStartsWhenTheOfferIsPublished(t *testing.T) {
 	require.GreaterOrEqual(t, closedAt.Sub(publishedAt), answerTimeout-20*time.Millisecond,
 		"the attempt ended before the answer had its time")
 }
+
+// Only an offer from an attempt started before a resubscription can have been missed by it.
+func TestAwaitingAnswerSinceComparesWithTheAttemptStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	before := time.Now()
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, p.ConnectOnce(nil))
+	time.Sleep(5 * time.Millisecond)
+	after := time.Now()
+
+	require.False(t, p.AwaitingAnswerSince(before), "the attempt started after that time")
+	require.True(t, p.AwaitingAnswerSince(after), "the attempt started before that time and is unanswered")
+}

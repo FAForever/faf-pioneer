@@ -270,6 +270,7 @@ var remoteSubscribeSettle = time.Second
 // offerer then offers), and an offer still waiting for that player's answer is repeated, since the player was not
 // listening when it was sent (its event stream reconnected, or its adapter restarted).
 func (p *PeerManager) onRemoteSubscribed(playerId uint) {
+	announced := time.Now()
 	time.AfterFunc(remoteSubscribeSettle, func() {
 		if p.ctx.Err() != nil {
 			return
@@ -279,7 +280,9 @@ func (p *PeerManager) onRemoteSubscribed(playerId uint) {
 			p.addPeerIfMissing(playerId)
 			return
 		}
-		if peer.AwaitingAnswer() {
+		// Only an offer sent before the subscription was announced can have been missed; repeating a newer one
+		// would replace an attempt that is about to be answered.
+		if peer.AwaitingAnswerSince(announced) {
 			applog.FromContext(peer.ctx).Info("Player resubscribed while our offer waits for an answer, offering again")
 			if err := peer.ConnectOnce(p.turnServer); err != nil {
 				applog.FromContext(peer.ctx).Warn("Offering again failed", zap.Error(err))
@@ -295,10 +298,11 @@ func (p *PeerManager) onRemoteSubscribed(playerId uint) {
 // are lost, so every offer still waiting for an answer is repeated (after the same settle time, as the other
 // players learn about our subscription the same way).
 func (p *PeerManager) OnOwnStreamReopened() {
+	reopened := time.Now()
 	time.AfterFunc(remoteSubscribeSettle, func() {
 		for _, id := range p.GetAllPeerIds() {
 			peer, ok := p.GetPeerById(id)
-			if !ok || !peer.AwaitingAnswer() {
+			if !ok || !peer.AwaitingAnswerSince(reopened) {
 				continue
 			}
 			applog.FromContext(peer.ctx).Info("Our event stream reopened while our offer waits for an answer, offering again")
