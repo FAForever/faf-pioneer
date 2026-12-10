@@ -349,3 +349,17 @@ or it slows down short outages).
 Full lab run with all fixes (`it/.netlab/final-fixed`, then the outage, lossy, TURN-over-TCP and far-away cases
 twice more with the 10 s check timeout, `it/.netlab/fixes5`): every `TestLab*` passes with the former
 known-issue gates removed; the loopback suite passes except `TestEventStreamDiesSilently` (F5, server side).
+
+## F14. Two offers in quick succession: the second attempt's checks failed (observed)
+
+`TestSignallingLatency/500ms_each_way` against an icebreaker build of FAForever/faf-icebreaker#193, 2026-12-09:
+the lobby's `ConnectToPeer` and the "player resubscribed" re-offer started attempts 1 and 2 of the offerer 35 ms
+apart. The answerer answered both, the offerer dialed the answer to attempt 2 with matching credentials, and still
+both sides' connectivity checks found no pair for 10 s (`connecting canceled by caller`); attempt 3 connected at once.
+pion logged only read errors of the relay sockets of the agents closed in between. Not understood yet; suspect state
+left over from closing an agent while it was still gathering (TURN allocations).
+
+The double offer itself came from the re-offer: it repeated an offer that was sent after the resubscription was
+announced, i.e. one the remote could not have missed. Fixed: only an attempt started before the announcement (or
+before our own stream reopened) is repeated (`Peer.AwaitingAnswerSince`). The underlying failure of two quick
+attempts remains open.

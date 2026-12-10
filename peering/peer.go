@@ -84,6 +84,7 @@ type Peer struct {
 	agentGen uint64
 	// attempt is the attempt number of the current agent: the one we offered, or the one of the offer we answer.
 	attempt         uint32
+	attemptStarted  time.Time
 	state           ice.ConnectionState
 	dialStarted     bool
 	usedRemoteUfrag string
@@ -224,6 +225,7 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 	gen := p.agentGen
 	p.agent = agent
 	p.attempt = attempt
+	p.attemptStarted = time.Now()
 	p.state = ice.ConnectionStateNew
 	p.dialStarted = false
 	p.usedRemoteUfrag = ""
@@ -576,6 +578,14 @@ func (p *Peer) AwaitingAnswer() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.offerer && p.agent != nil && !p.dialStarted && !p.closed
+}
+
+// AwaitingAnswerSince reports whether the offerer's current attempt, started before t, still waits for the answer:
+// its offer may have gone out while the remote (or we) did not listen. An attempt started after t needs no repeat.
+func (p *Peer) AwaitingAnswerSince(t time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offerer && p.agent != nil && !p.dialStarted && !p.closed && p.attemptStarted.Before(t)
 }
 
 func (p *Peer) isCurrentAgent(gen uint64) bool {
