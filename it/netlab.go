@@ -483,8 +483,9 @@ func (s *Site) ChangeLocalAddress() string {
 	if len(s.nats) == 0 {
 		s.lab.t.Fatalf("%s is public; use ChangePublicAddress", s)
 	}
-	if s.nats[len(s.nats)-1] == FullCone {
-		// Its DNAT rule would still send inbound flows to the old address.
+	if s.nats[0] == FullCone {
+		// The NAT next to the LAN (nats are innermost first): its DNAT rule would still send inbound flows to the
+		// old address.
 		s.lab.t.Fatalf("%s: changing the LAN address behind a full cone is not supported", s)
 	}
 	s.mu.Lock()

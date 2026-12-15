@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"faf-pioneer/icebreaker"
+	"faf-pioneer/util"
 
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +54,7 @@ func TestCandidatesOfANewerAttemptAreSentAfterAnInFlightOutdatedSend(t *testing.
 
 	oldDone := make(chan struct{})
 	go func() {
-		publish(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, oldCurrent.Load)
+		publish(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, oldCurrent.Load, func() {})
 		close(oldDone)
 	}()
 	<-sender.entered // the old send is in flight
@@ -62,7 +63,7 @@ func TestCandidatesOfANewerAttemptAreSentAfterAnInFlightOutdatedSend(t *testing.
 	oldCurrent.Store(false)
 	newDone := make(chan struct{})
 	go func() {
-		publish(&icebreaker.IceSession{Ufrag: "new", Pwd: "p"}, nil, func() bool { return true })
+		publish(&icebreaker.IceSession{Ufrag: "new", Pwd: "p"}, nil, func() bool { return true }, func() {})
 		close(newDone)
 	}()
 
@@ -82,7 +83,7 @@ func TestCandidatesOfAnOutdatedAttemptAreNotSent(t *testing.T) {
 	sender := &recordingSender{block: make(chan struct{}), entered: make(chan struct{})}
 	m := &PeerManager{ctx: context.Background(), sendEvent: sender.send}
 
-	m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return false })
+	m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return false }, func() {})
 
 	require.Empty(t, sender.order())
 }
@@ -101,14 +102,14 @@ func TestCandidatesOfARecreatedPeerAreSentAfterTheOldPeersInFlightSend(t *testin
 
 	oldDone := make(chan struct{})
 	go func() {
-		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return true })
+		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "old", Pwd: "p"}, nil, func() bool { return true }, func() {})
 		close(oldDone)
 	}()
 	<-sender.entered
 
 	newDone := make(chan struct{})
 	go func() { // the recreated peer has its own callback
-		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "new", Pwd: "p"}, nil, func() bool { return true })
+		m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "new", Pwd: "p"}, nil, func() bool { return true }, func() {})
 		close(newDone)
 	}()
 
@@ -130,7 +131,7 @@ func TestPeerClosingIsSentAfterInFlightCandidateSends(t *testing.T) {
 	sender := newBlockingSender()
 	m := &PeerManager{ctx: context.Background(), sendEvent: sender.send, peers: map[uint]*Peer{}}
 
-	go m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "inflight", Pwd: "p"}, nil, func() bool { return true })
+	go m.onPeerCandidatesGathered(7)(&icebreaker.IceSession{Ufrag: "inflight", Pwd: "p"}, nil, func() bool { return true }, func() {})
 	<-sender.entered
 
 	closed := make(chan struct{})
@@ -148,4 +149,31 @@ func TestPeerClosingIsSentAfterInFlightCandidateSends(t *testing.T) {
 	close(sender.block)
 	<-closed
 	require.Equal(t, []string{"inflight", "peerClosing"}, sender.order())
+}
+
+// A player that leaves during the settle time of its subscription must not get a peer again from it.
+func TestDelayedSubscriptionDoesNotRecreateARemovedPeer(t *testing.T) {
+	settle := remoteSubscribeSettle
+	remoteSubscribeSettle = 20 * time.Millisecond
+	defer func() { remoteSubscribeSettle = settle }()
+
+	// The local player is the answerer (larger id), so creating the peer starts nothing.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gamePort, err := util.GetFreeUdpPort()
+	require.NoError(t, err)
+	m := &PeerManager{ctx: ctx, localUserId: 9, gameUdpPort: gamePort, peers: map[uint]*Peer{},
+		reconnectionRequests: make(chan uint, maxLobbyPeers)}
+	require.NotNil(t, m.addPeerIfMissing(7))
+
+	m.onRemoteSubscribed(7)
+	m.RemovePeer(7)
+	time.Sleep(100 * time.Millisecond)
+	_, exists := m.GetPeerById(7)
+	require.False(t, exists, "the subscription was announced before the player left")
+
+	m.onRemoteSubscribed(7) // the player joins again
+	require.Eventually(t, func() bool { _, ok := m.GetPeerById(7); return ok }, time.Second, 10*time.Millisecond)
+	peer, _ := m.GetPeerById(7)
+	_ = peer.Close()
 }

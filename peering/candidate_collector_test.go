@@ -94,7 +94,7 @@ func TestUnreachableTurnServerDoesNotDelayCandidatesBeyondDeadline(t *testing.T)
 	published := make(chan []string, 4)
 	p := newTestPeer(t, ctx, true, listenGame(t))
 	p.gatherDeadline = 500 * time.Millisecond
-	p.onCandidatesGathered = func(_ *icebreaker.IceSession, c []string, _ func() bool) { published <- c }
+	p.onCandidatesGathered = func(_ *icebreaker.IceSession, c []string, _ func() bool, _ func()) { published <- c }
 
 	start := time.Now()
 	require.NoError(t, p.ConnectOnce([]*stun.URI{turnUri}))
