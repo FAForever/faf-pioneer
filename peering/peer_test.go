@@ -68,10 +68,10 @@ func listenGame(t *testing.T) *net.UDPConn {
 // wire delivers the published candidates of each peer to the other one, as ICE-Breaker would.
 func wire(t *testing.T, a, b *Peer) {
 	t.Helper()
-	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool) {
+	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool, _ func()) {
 		go func() { require.NoError(t, b.AddCandidates(&icebreaker.CandidatesMessage{Session: s, Candidates: c})) }()
 	}
-	b.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool) {
+	b.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, _ func() bool, _ func()) {
 		go func() { require.NoError(t, a.AddCandidates(&icebreaker.CandidatesMessage{Session: s, Candidates: c})) }()
 	}
 }
@@ -122,9 +122,9 @@ func TestOutdatedCredentialsDoNotPreventConnecting(t *testing.T) {
 	offers := atomic.Int32{}
 	wire(t, a, b)
 	publishOffer := a.onCandidatesGathered
-	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, current func() bool) {
+	a.onCandidatesGathered = func(s *icebreaker.IceSession, c []string, current func() bool, abandon func()) {
 		offers.Add(1)
-		publishOffer(s, c, current)
+		publishOffer(s, c, current, abandon)
 	}
 
 	// An offer of an attempt that no longer exists, e.g. delivered late from before a reconnect.
@@ -168,7 +168,7 @@ func TestAnswererNeverStartsAnAttempt(t *testing.T) {
 	defer cancel()
 
 	p := newTestPeer(t, ctx, false, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {
 		t.Error("the answerer must not publish candidates without an offer")
 	}
 	require.Error(t, p.ConnectOnce(nil))
@@ -185,7 +185,7 @@ func TestAnswererAnswersEachNewOffer(t *testing.T) {
 
 	p := newTestPeer(t, ctx, false, listenGame(t))
 	answers := make(chan string, 4)
-	p.onCandidatesGathered = func(s *icebreaker.IceSession, _ []string, _ func() bool) { answers <- s.Ufrag }
+	p.onCandidatesGathered = func(s *icebreaker.IceSession, _ []string, _ func() bool, _ func()) { answers <- s.Ufrag }
 
 	offer := func(attempt uint32) *icebreaker.CandidatesMessage {
 		ufrag, err := newAttemptUfrag(ufragRoleOffer, attempt)
@@ -226,7 +226,7 @@ func TestOffererUsesOnlyTheAnswerToItsCurrentAttempt(t *testing.T) {
 	defer cancel()
 
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	require.NoError(t, p.ConnectOnce(nil))
 	require.NoError(t, p.ConnectOnce(nil))
 
@@ -310,7 +310,7 @@ func TestStalledAttemptWithoutRemoteCandidatesEnds(t *testing.T) {
 
 	states := make(chan ice.ConnectionState, 8)
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) { states <- s }
 
 	require.NoError(t, p.ConnectOnce(nil))
@@ -332,7 +332,7 @@ func TestAnswerAfterStalledAttemptIsIgnored(t *testing.T) {
 	defer cancel()
 
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	require.NoError(t, p.ConnectOnce(nil))
 
 	p.mu.Lock()
@@ -357,7 +357,7 @@ func TestOutdatedAgentIsNotCurrent(t *testing.T) {
 	defer cancel()
 
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	require.NoError(t, p.ConnectOnce(nil))
 	p.mu.Lock()
 	first := p.agentGen
@@ -392,7 +392,7 @@ func TestRelayOnlyAttemptPublishesNoHostOrReflexiveCandidates(t *testing.T) {
 	p := newTestPeer(t, ctx, true, listenGame(t))
 	p.forceTurnRelay = true
 	published := make(chan []string, 1)
-	p.onCandidatesGathered = func(_ *icebreaker.IceSession, c []string, _ func() bool) { published <- c }
+	p.onCandidatesGathered = func(_ *icebreaker.IceSession, c []string, _ func() bool, _ func()) { published <- c }
 
 	// Without a TURN server there is nothing to gather, and nothing else may be published instead.
 	require.NoError(t, p.ConnectOnce(nil))
@@ -474,7 +474,7 @@ func TestTimedOutAttemptClosesItsAgent(t *testing.T) {
 
 	states := make(chan ice.ConnectionState, 8)
 	p := newTestPeer(t, ctx, false, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) { states <- s }
 
 	// An offer without candidates: Accept can never connect and times out.
@@ -505,7 +505,7 @@ func TestAwaitingAnswerUntilTheAnswerArrives(t *testing.T) {
 	defer cancel()
 
 	offerer := newTestPeer(t, ctx, true, listenGame(t))
-	offerer.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	offerer.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	require.False(t, offerer.AwaitingAnswer(), "no attempt yet")
 	require.NoError(t, offerer.ConnectOnce(nil))
 	require.True(t, offerer.AwaitingAnswer())
@@ -542,7 +542,7 @@ func TestAnswerTimeoutStartsWhenTheOfferIsPublished(t *testing.T) {
 	published := make(chan time.Time, 1)
 	closed := make(chan time.Time, 1)
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) { published <- time.Now() }
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) { published <- time.Now() }
 	p.onStateChanged = func(_ *Peer, s ice.ConnectionState) {
 		if s == ice.ConnectionStateClosed {
 			closed <- time.Now()
@@ -571,7 +571,7 @@ func TestAwaitingAnswerSinceComparesWithTheAttemptStart(t *testing.T) {
 	defer cancel()
 
 	p := newTestPeer(t, ctx, true, listenGame(t))
-	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool) {}
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
 	before := time.Now()
 	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, p.ConnectOnce(nil))
@@ -580,4 +580,62 @@ func TestAwaitingAnswerSinceComparesWithTheAttemptStart(t *testing.T) {
 
 	require.False(t, p.AwaitingAnswerSince(before), "the attempt started after that time")
 	require.True(t, p.AwaitingAnswerSince(after), "the attempt started before that time and is unanswered")
+}
+
+// Two resubscription handlers that both saw the unanswered attempt A must not both replace it: the second one
+// would close the attempt B the first one started, although B started after both resubscriptions.
+func TestRepeatedOfferReplacesAnUnansweredAttemptOnlyOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	p.onCandidatesGathered = func(*icebreaker.IceSession, []string, func() bool, func()) {}
+	require.NoError(t, p.ConnectOnce(nil))
+	time.Sleep(5 * time.Millisecond)
+	first, second := time.Now(), time.Now()
+
+	repeated, err := p.RepeatOfferIfAwaitingAnswerSince(first, nil)
+	require.NoError(t, err)
+	require.True(t, repeated, "attempt A started before the resubscription and is unanswered")
+	p.mu.Lock()
+	attemptB := p.attempt
+	p.mu.Unlock()
+
+	repeated, err = p.RepeatOfferIfAwaitingAnswerSince(second, nil)
+	require.NoError(t, err)
+	require.False(t, repeated, "attempt B started after the resubscription")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Equal(t, attemptB, p.attempt)
+}
+
+// Abandoning an attempt whose candidates could not be sent must not close the attempt started after it.
+func TestAbandoningAnAttemptKeepsTheNewerOne(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newTestPeer(t, ctx, true, listenGame(t))
+	abandons := make(chan func(), 2)
+	p.onCandidatesGathered = func(_ *icebreaker.IceSession, _ []string, _ func() bool, abandon func()) {
+		abandons <- abandon
+	}
+	closed := make(chan struct{}, 2)
+	p.onStateChanged = func(_ *Peer, state ice.ConnectionState) {
+		if state == ice.ConnectionStateClosed {
+			closed <- struct{}{}
+		}
+	}
+
+	require.NoError(t, p.ConnectOnce(nil))
+	abandonA := <-abandons
+	require.NoError(t, p.ConnectOnce(nil))
+	<-abandons
+
+	abandonA()
+	require.True(t, p.AwaitingAnswer(), "attempt B must keep running")
+	select {
+	case <-closed:
+		t.Fatal("abandoning the replaced attempt must not report a closed attempt")
+	default:
+	}
 }

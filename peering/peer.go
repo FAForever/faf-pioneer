@@ -71,8 +71,9 @@ type Peer struct {
 	iceToGameChannel chan []byte
 	gameDataProxy    *moho.GameUDPProxy
 
-	onCandidatesGathered func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool)
-	onStateChanged       func(peer *Peer, state ice.ConnectionState)
+	onCandidatesGathered func(session *icebreaker.IceSession, candidates []string, stillCurrent func() bool,
+		abandon func())
+	onStateChanged func(peer *Peer, state ice.ConnectionState)
 
 	// attempts numbers the offers to this remote player. It outlives the Peer (see PeerManager.attemptCounter),
 	// so a late answer for a removed peer cannot match an attempt of the peer created again.
@@ -174,11 +175,25 @@ func CreatePeer(
 // as the offer through onCandidatesGathered. As soon as the answer arrives the agent connects. The answerer
 // never starts attempts, it answers the offers in AddCandidates.
 func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
+	_, err := p.connectOnceIf(iceServers, nil)
+	return err
+}
+
+// RepeatOfferIfAwaitingAnswerSince starts a fresh attempt like ConnectOnce, but only if the current attempt
+// started before t and still waits for the answer (see AwaitingAnswerSince). The check and the replacement share
+// one critical section: of two callers that both saw the old attempt, the second sees the attempt the first one
+// started and keeps it. It reports whether it started an attempt.
+func (p *Peer) RepeatOfferIfAwaitingAnswerSince(t time.Time, iceServers []*stun.URI) (bool, error) {
+	return p.connectOnceIf(iceServers, func() bool { return p.awaitingAnswerSinceLocked(t) })
+}
+
+// connectOnceIf starts a fresh offerer attempt if cond (nil: always), checked while holding p.mu, holds.
+func (p *Peer) connectOnceIf(iceServers []*stun.URI, cond func() bool) (bool, error) {
 	if !p.offerer {
-		return errors.New("only the offerer starts ICE attempts")
+		return false, errors.New("only the offerer starts ICE attempts")
 	}
 	if p.IsDisabled() {
-		return errors.New("peer is disabled")
+		return false, errors.New("peer is disabled")
 	}
 
 	p.mu.Lock()
@@ -186,12 +201,15 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 
 	// Close can have finished between the check above and taking the lock.
 	if p.closed {
-		return errors.New("peer is closed")
+		return false, errors.New("peer is closed")
+	}
+	if cond != nil && !cond() {
+		return false, nil
 	}
 
 	gen, err := p.startAttemptLocked(iceServers, ufragRoleOffer, p.attempts.Add(1))
 	if err != nil {
-		return err
+		return true, err
 	}
 
 	// If the answer never reaches us (lost in signalling, signalling down on either side, or the remote cannot
@@ -199,7 +217,7 @@ func (p *Peer) ConnectOnce(iceServers []*stun.URI) error {
 	// that a reconnection gets scheduled: answerTimeout after the offer is sent (see startAttemptLocked), and
 	// here in case it never is.
 	time.AfterFunc(unpublishedAttemptTimeout, func() { p.endStalledAttempt(gen) })
-	return nil
+	return true, nil
 }
 
 // startAttemptLocked replaces the current agent with a new one for the given attempt and starts gathering.
@@ -249,7 +267,7 @@ func (p *Peer) startAttemptLocked(iceServers []*stun.URI, role byte, attempt uin
 			return // replaced or closed while gathering, do not publish outdated credentials
 		}
 		p.onCandidatesGathered(&icebreaker.IceSession{Ufrag: ufrag, Pwd: pwd}, candidates,
-			func() bool { return p.isCurrentAgent(gen) })
+			func() bool { return p.isCurrentAgent(gen) }, func() { p.endAttemptOf(gen) })
 		if role == ufragRoleOffer {
 			// The offer is out (or its send failed, which ends the attempt anyway): wait for the answer.
 			time.AfterFunc(answerTimeout, func() { p.endStalledAttempt(gen) })
@@ -544,10 +562,12 @@ func (p *Peer) effectiveGatherDeadline() time.Duration {
 	return gatherDeadline
 }
 
-// endAttempt closes the agent of the current attempt and reports it closed, so the offerer schedules a new one.
-func (p *Peer) endAttempt() {
+// endAttemptOf closes the agent of generation gen, if it is still the current one, and reports it closed, so the
+// offerer schedules a new attempt. The check and the close share one critical section, so an attempt started
+// meanwhile is never closed instead.
+func (p *Peer) endAttemptOf(gen uint64) {
 	p.mu.Lock()
-	running := p.agent != nil && !p.closed
+	running := p.agentGen == gen && p.agent != nil && !p.closed
 	if running {
 		p.closeAgentLocked()
 	}
@@ -585,6 +605,10 @@ func (p *Peer) AwaitingAnswer() bool {
 func (p *Peer) AwaitingAnswerSince(t time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.awaitingAnswerSinceLocked(t)
+}
+
+func (p *Peer) awaitingAnswerSinceLocked(t time.Time) bool {
 	return p.offerer && p.agent != nil && !p.dialStarted && !p.closed && p.attemptStarted.Before(t)
 }
 
